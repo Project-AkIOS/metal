@@ -101,6 +101,20 @@ main(int argc, char **argv)
 		signal(SIGABRT, crashed);
 	}
 	glsl_type_singleton_init_or_ref();
+	if (strcmp(argv[1], "--kbc") == 0) {
+		/* (11-29) mali_stage_host --kbc KERNEL.bc: a compute function's raw module, through mali_kernel_compile */
+		const void *kb = os_read_file(argv[2], &fs_size);
+		if (kb == NULL) {
+			fprintf(stderr, "mali_stage_host: unreadable module\n");
+			return 1;
+		}
+		if (mali_kernel_compile(kb, fs_size, fc, 0, &fs, why, sizeof(why)) != 0) {
+			printf("kernel: REFUSED: %s\n", why);
+			return 2;
+		}
+		printf("kernel: %zu bytes of code, %u registers, tls %u\n", fs.size, fs.work_regs, fs.tls_size);
+		return 0;
+	}
 	if (strcmp(argv[1], "--bc") == 0) {
 		/* (11-29) mali_stage_host --bc VS.bc FS.bc [LINKED.bc ...]: raw modules (as the plug-in's metal_dump=fn prints
 		 * them), the fragment stage linked with the visible functions given, as a pipeline's MTLLinkedFunctions */
