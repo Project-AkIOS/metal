@@ -134,6 +134,19 @@ struct air_to_nir_options {
     * entry point of the corpus and is counted separately.
     */
    bool library_wrapper;
+
+   /* (AkIOS 11-29) The pipeline's linked functions (MTLLinkedFunctions: functions and privateFunctions), each an AIR
+    * module of one air.visible function. A call of a function the module only declares, NAME.MTL_VISIBLE_FN_REF (or
+    * NAME), is translated from the linked module that defines NAME -- what Metal does when it links visible
+    * functions into a pipeline. A callee using module-scope globals of its own is refused by name.
+    */
+   const struct air_linked_module *linked;
+   unsigned num_linked;
+};
+
+struct air_linked_module {
+   const void *bitcode;
+   size_t size;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may

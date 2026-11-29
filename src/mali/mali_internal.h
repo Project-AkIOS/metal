@@ -734,6 +734,9 @@ using namespace mali;   // (it was an anonymous namespace: its names are seen ou
 
 struct hakios_metal_program {
     mali_kernel_binary vs = {}, fs = {};
+    // (11-29) the pipeline's linked functions (MTLLinkedFunctions), each an air.visible function's module: every
+    // compile of this program hands them to the front end (LinkedNow), and they are part of its cache keys (withLinked)
+    std::vector<std::vector<uint8_t>> linked;
     std::atomic<int> refs{1};
     std::mutex lock;
     hakios_metal_device *device = nullptr;
@@ -1005,7 +1008,8 @@ bool rtFormat(unsigned f, uint32_t &rt1);
 // backdrop capture is a BGR5A1 one: the blurred sheet too dark, and a black box where a frame redrew a part of it only.
 inline bool rt5551(uint32_t rt1) { return !(rt1 & kRtOurs) && ((rt1 >> 3) & 31) == 28; }
 inline bool rt565(uint32_t rt1) { return !(rt1 & kRtOurs) && ((rt1 >> 3) & 31) == 21; }
-inline uint32_t rtInternal(uint32_t rt1) { return (rt1 & kRtRaw) ? ((rt1 & kRtWide) ? 35u : 34u) : (rt1 & kRtWide) ? 18 : (rt1 & kRtFloat) ? (rt1 >> 3) & 31 : rt5551(rt1) ? 6 : rt565(rt1) ? 5 : 1; }
+inline bool rt1010102(uint32_t rt1) { return !(rt1 & kRtOurs) && ((rt1 >> 3) & 31) == 24; }   // (11-29) RGB10A2/BGR10A2
+inline uint32_t rtInternal(uint32_t rt1) { return (rt1 & kRtRaw) ? ((rt1 & kRtWide) ? 35u : 34u) : (rt1 & kRtWide) ? 18 : (rt1 & kRtFloat) ? (rt1 >> 3) & 31 : rt5551(rt1) ? 6 : rt565(rt1) ? 5 : rt1010102(rt1) ? 2 : 1; }
 inline uint32_t rtKilobytes(uint32_t rt1) { return (rt1 & kRtWide) ? 2 : 1; }   // of the tile buffer, a 16x16 tile (or 8x8 of 4 samples)
 inline uint32_t
 rtBlend(uint32_t rt1)
@@ -1019,6 +1023,7 @@ rtBlend(uint32_t rt1)
     // linear, some forty times too dark in the shadows: Maps' and Weather's maps in dark mode were all but black
     if (rt5551(rt1)) return 225u << 12;                         // RGB5_A1_PU (not dithered), RGBA
     if (rt565(rt1)) return 227u << 12 | 16;                     // R5G6B5_PU, RGB1
+    if (rt1010102(rt1)) return 238u << 12;                      // RGB10_A2 TB, RGBA
     if (!(rt1 & kRtFloat)) return 237u << 12 | ((rt1 & 1u << 14) ? 1u << 20 : 0u);
     return ((rt1 >> 3) & 31) == 16 ? 199u << 12 : 207u << 12;
 }
@@ -1057,6 +1062,14 @@ rtClear(uint32_t rt1, const double *k)
         uint32_t h[3];
         for (int i = 0; i < 3; i++) h[i] = k[i] > 0 ? halfOf(k[i]) & 0x7fff : 0;
         return h[0] >> 4 | (h[1] >> 4) << 11 | (h[2] >> 5) << 22;
+    }
+    if (rt1010102(rt1)) {
+        // (11-29) R10G10B10A2's tile buffer: 10, 10, 10 and 2 bits, no fraction bits, red from bit 0
+        auto un = [](double v, unsigned bits) {
+            v = v < 0 ? 0 : v > 1 ? 1 : v;
+            return (uint32_t)(v * ((1u << bits) - 1) + 0.5);
+        };
+        return un(k[0], 10) | un(k[1], 10) << 10 | un(k[2], 10) << 20 | un(k[3], 2) << 30;
     }
     if (rt5551(rt1) || rt565(rt1)) {
         // (the tile buffer's layout: red from bit 0, a channel's value above its fraction bits)
@@ -1638,3 +1651,16 @@ blitLayers(hakios_metal_cb *cb, hakios_metal_texture *from, unsigned from_level,
 extern "C++" int blitLayers(hakios_metal_cb *cb, hakios_metal_texture *from, unsigned from_level, unsigned from_layer, unsigned sx, unsigned sy, unsigned sw, unsigned sh, hakios_metal_texture *to, unsigned to_level, unsigned to_layer, unsigned dx, unsigned dy, unsigned dw, unsigned dh, int linear);
 }  // extern "C"
 hakios_metal_texture * nothingTexture(hakios_metal_device *d);
+
+// (11-29) the linked functions of P for the compiles this thread does while it lives (compile_mali.c mali_set_linked)
+struct LinkedNow {
+    std::vector<mali_linked_module> mods;
+    explicit LinkedNow(const hakios_metal_program *p)
+    {
+        for (const std::vector<uint8_t> &m : p->linked) mods.push_back({ m.data(), m.size() });
+        mali_set_linked(mods.data(), (unsigned)mods.size());
+    }
+    ~LinkedNow() { mali_set_linked(nullptr, 0); }
+};
+// a program's cache KEY told apart by its linked functions (unchanged without any)
+uint64_t withLinked(uint64_t key, const hakios_metal_program *p);

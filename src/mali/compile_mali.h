@@ -122,6 +122,10 @@ struct mali_vertex_fetch {
 int mali_vertex_compile(const void *bitcode, size_t size, const struct mali_constant *constants, unsigned count,
     const struct mali_vertex_fetch *fetch, struct mali_kernel_binary *out, char *error, size_t error_size);
 /* a vertex function (FRAGMENT 0), or a fragment function (FRAGMENT 1) against VERTEX's varyings; as mali_kernel_compile */
+/* (11-29) the linked functions (AIR modules of air.visible functions) for this thread's next compiles; 0 clears */
+struct mali_linked_module { const void *bitcode; size_t size; };
+void mali_set_linked(const struct mali_linked_module *linked, unsigned count);
+
 int mali_stage_compile(const void *bitcode, size_t size, const struct mali_constant *constants, unsigned count, int fragment,
     const struct mali_kernel_binary *vertex, struct mali_kernel_binary *out, char *error, size_t error_size);
 /* A FRAGMENT STAGE SPECIALISED FOR ONE BUFFER'S BYTES (hakios_metal_program_specialize, 11-11): this thread's fragment

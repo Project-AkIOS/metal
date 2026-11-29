@@ -2359,6 +2359,39 @@ aggregate_pass_params(struct air_ctx *c, const struct air_val *value, const stru
 
 static struct air_val *air_peek(struct air_ctx *c, const struct air_value *v);
 
+
+/* (11-29) the linked function a declaration NAME (or NAME.MTL_VISIBLE_FN_REF) stands for: the defined function of
+ * that name in one of the pipeline's linked modules (options->linked), each module read once; NULL when none */
+static const struct air_function *
+linked_function(struct air_ctx *c, const char *declared)
+{
+   static const char suffix[] = ".MTL_VISIBLE_FN_REF";
+   size_t len = strlen(declared), sl = sizeof(suffix) - 1;
+   if (len > sl && !strcmp(declared + len - sl, suffix))
+      len -= sl;
+   if (!c->linked_modules)
+      c->linked_modules = rzalloc_array(c->mem_ctx, const struct air_module *, c->options->num_linked);
+   for (unsigned k = 0; k < c->options->num_linked; k++) {
+      if (!c->linked_modules[k]) {
+         const char *err = NULL;
+         c->linked_modules[k] = air_module_read(c->mem_ctx, c->options->linked[k].bitcode,
+                                                c->options->linked[k].size, &err);
+         if (!c->linked_modules[k])
+            continue;
+      }
+      const struct air_module *lm = c->linked_modules[k];
+      for (unsigned i = 0; i < lm->num_functions; i++) {
+         const struct air_function *g = lm->functions[i];
+         if (g->is_declaration || !g->num_blocks || !g->base.name)
+            continue;
+         if (strlen(g->base.name) == len && !strncmp(g->base.name, declared, len)) {
+            return g;
+         }
+      }
+   }
+   return NULL;
+}
+
 static nir_function *
 translate_callee(struct air_ctx *c, const struct air_function *f,
                  struct air_val **argv, bool *is_param)
@@ -2387,9 +2420,22 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    if (e)
       return e->data;
 
+   if ((f->is_declaration || !f->num_blocks) && f->base.name && c->options && c->options->num_linked) {
+      /* (11-29) a visible function linked into the pipeline: NAME.MTL_VISIBLE_FN_REF is NAME of a linked module */
+      const struct air_function *def = linked_function(c, f->base.name);
+      if (def) {
+         e = specialised ? NULL : _mesa_hash_table_search(c->fns, def);
+         if (e) {
+            _mesa_hash_table_insert(c->fns, f, e->data);
+            return e->data;
+         }
+         f = def;
+      }
+   }
    if (f->is_declaration || !f->num_blocks) {
-      air_error(c, "intrinsic: a call of %s, which the module only declares",
-                f->base.name ? f->base.name : "a function");
+      air_error(c, "intrinsic: a call of %s, which the module only declares%s",
+                f->base.name ? f->base.name : "a function",
+                c->options && c->options->num_linked ? " (and no linked function defines)" : "");
       return NULL;
    }
 
@@ -2599,13 +2645,16 @@ bool
 air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
    const struct air_function *f = NULL;
-   for (unsigned i = 0; i < c->m->num_functions; i++) {
-      const char *fname = c->m->functions[i]->base.name;
-      if (fname && !strcmp(fname, name)) {
-         f = c->m->functions[i];
-         break;
+   /* (11-29) a definition in any module (a linked function's helpers live in its own), else the declaration */
+   for (unsigned mi = 0; mi < c->num_mods && (!f || f->is_declaration); mi++)
+      for (unsigned i = 0; i < c->mods[mi]->num_functions; i++) {
+         const char *fname = c->mods[mi]->functions[i]->base.name;
+         if (fname && !strcmp(fname, name) && (!f || !c->mods[mi]->functions[i]->is_declaration)) {
+            f = c->mods[mi]->functions[i];
+            if (!f->is_declaration)
+               break;
+         }
       }
-   }
    if (!f)
       return air_error(c, "intrinsic: a call of %s, which is not a function of this "
                           "module", name);
@@ -3350,7 +3399,11 @@ translate_body_blocks(struct air_ctx *c)
 static int
 function_constant_index(struct air_ctx *c, const struct air_global *g)
 {
-   const struct air_named_md *n = named_md(c->m, "air.function_constants");
+   const struct air_module *gm = c->m;
+   for (unsigned i = 0; i < c->num_gl; i++)
+      if (c->gl[i] == g)
+         gm = c->gl_mod[i];
+   const struct air_named_md *n = named_md(gm, "air.function_constants");
    for (unsigned i = 0; i < (n ? n->num_ops : 0); i++) {
       const struct air_md *node = n->ops[i];
       if (!node || node->kind != AIR_MD_NODE || !node->num_ops)
@@ -3414,9 +3467,9 @@ const_mentions(const struct air_value *v, const struct air_value *target, unsign
 static void
 plan_global_folding(struct air_ctx *c)
 {
-   for (unsigned i = 0; i < c->m->num_globals; i++) {
+   for (unsigned i = 0; i < c->num_gl; i++) {
       struct air_global_plan *pl = &c->global_plan[i];
-      const struct air_global *g = c->m->globals[i];
+      const struct air_global *g = c->gl[i];
       if (pl->skip || pl->class != AIR_PTR_SCRATCH)
          continue;
       const struct air_type *t = g->value_type;
@@ -3425,11 +3478,12 @@ plan_global_folding(struct air_ctx *c)
          continue;
       bool ok = true;
       unsigned stores = 0;
-      for (unsigned k = 0; ok && k < c->m->num_globals; k++)
-         if (k != i && const_mentions(c->m->globals[k]->init, &g->base, 8))
+      for (unsigned k = 0; ok && k < c->num_gl; k++)
+         if (k != i && const_mentions(c->gl[k]->init, &g->base, 8))
             ok = false;
-      for (unsigned fi = 0; ok && fi < c->m->num_functions; fi++) {
-         const struct air_function *f = c->m->functions[fi];
+      for (unsigned mi = 0; ok && mi < c->num_mods; mi++)
+      for (unsigned fi = 0; ok && fi < c->mods[mi]->num_functions; fi++) {
+         const struct air_function *f = c->mods[mi]->functions[fi];
          bool is_init = f->section && !strcmp(f->section, "air.static_init");
          for (unsigned bi = 0; ok && bi < f->num_blocks; bi++) {
             const struct air_block *blk = &f->blocks[bi];
@@ -3468,8 +3522,8 @@ mark_store_roots(struct air_ctx *c, const struct air_value *v, unsigned depth)
    if (!v || depth == 0)
       return;
    if (v->kind == AIR_VALUE_GLOBAL) {
-      for (unsigned i = 0; i < c->m->num_globals; i++) {
-         if (&c->m->globals[i]->base != v)
+      for (unsigned i = 0; i < c->num_gl; i++) {
+         if (&c->gl[i]->base != v)
             continue;
          const struct air_global_plan *pl = &c->global_plan[i];
          if (pl->class != AIR_PTR_SCRATCH || !pl->has_offset)
@@ -3480,7 +3534,7 @@ mark_store_roots(struct air_ctx *c, const struct air_value *v, unsigned depth)
          }
          c->scratch_dirty[c->num_scratch_dirty].lo = pl->offset;
          c->scratch_dirty[c->num_scratch_dirty].hi =
-            pl->offset + air_type_alloc_size(c->m, c->m->globals[i]->value_type);
+            pl->offset + air_type_alloc_size(c->m, c->gl[i]->value_type);
          c->num_scratch_dirty++;
          return;
       }
@@ -3517,8 +3571,9 @@ mark_store_roots(struct air_ctx *c, const struct air_value *v, unsigned depth)
 static void
 plan_scratch_dirty(struct air_ctx *c)
 {
-   for (unsigned fi = 0; fi < c->m->num_functions; fi++) {
-      const struct air_function *f = c->m->functions[fi];
+   for (unsigned mi = 0; mi < c->num_mods; mi++)
+   for (unsigned fi = 0; fi < c->mods[mi]->num_functions; fi++) {
+      const struct air_function *f = c->mods[mi]->functions[fi];
       if (f->section && !strcmp(f->section, "air.static_init"))
          continue;
       for (unsigned bi = 0; bi < f->num_blocks; bi++)
@@ -3579,8 +3634,8 @@ foldable_global_plan(struct air_ctx *c, const struct air_value *v)
 {
    if (!c->global_plan || !v || v->kind != AIR_VALUE_GLOBAL)
       return NULL;
-   for (unsigned i = 0; i < c->m->num_globals; i++)
-      if (&c->m->globals[i]->base == v)
+   for (unsigned i = 0; i < c->num_gl; i++)
+      if (&c->gl[i]->base == v)
          return c->global_plan[i].fold ? &c->global_plan[i] : NULL;
    return NULL;
 }
@@ -3589,10 +3644,10 @@ static void
 plan_globals(struct air_ctx *c)
 {
    c->global_plan = rzalloc_array(c->mem_ctx, struct air_global_plan,
-                                  MAX2(c->m->num_globals, 1));
-   for (unsigned i = 0; i < c->m->num_globals; i++) {
+                                  MAX2(c->num_gl, 1));
+   for (unsigned i = 0; i < c->num_gl; i++) {
       struct air_global_plan *pl = &c->global_plan[i];
-      const struct air_global *g = c->m->globals[i];
+      const struct air_global *g = c->gl[i];
       const char *name = g->base.name ? g->base.name : "";
 
       /* llvm.compiler.used and llvm.global_ctors are lists for the linker,
@@ -3669,11 +3724,11 @@ plan_globals(struct air_ctx *c)
 static void
 materialise_globals(struct air_ctx *c)
 {
-   for (unsigned i = 0; i < c->m->num_globals; i++) {
+   for (unsigned i = 0; i < c->num_gl; i++) {
       const struct air_global_plan *pl = &c->global_plan[i];
       if (pl->skip)
          continue;
-      const struct air_global *g = c->m->globals[i];
+      const struct air_global *g = c->gl[i];
       struct air_ptr p = {
          .pointee = g->value_type,
          .class = pl->class,
@@ -3779,9 +3834,9 @@ write_constant(struct air_ctx *c, const struct air_type *t, const struct air_val
 static void
 store_global_initialisers(struct air_ctx *c)
 {
-   for (unsigned i = 0; i < c->m->num_globals && !c->error[0]; i++) {
+   for (unsigned i = 0; i < c->num_gl && !c->error[0]; i++) {
       const struct air_global_plan *pl = &c->global_plan[i];
-      const struct air_global *g = c->m->globals[i];
+      const struct air_global *g = c->gl[i];
       if (pl->skip || pl->class != AIR_PTR_SCRATCH || !pl->has_offset || !g->init || !g->value_type)
          continue;
       const uint64_t size = air_type_alloc_size(c->m, g->value_type);
@@ -3890,8 +3945,9 @@ walk_static_initializer(struct air_ctx *c, const struct air_function *f)
 static void
 run_static_initializers(struct air_ctx *c)
 {
-   for (unsigned i = 0; i < c->m->num_functions; i++) {
-      const struct air_function *f = c->m->functions[i];
+   for (unsigned mi = 0; mi < c->num_mods; mi++)
+   for (unsigned i = 0; i < c->mods[mi]->num_functions; i++) {
+      const struct air_function *f = c->mods[mi]->functions[i];
       if (f->is_declaration || !f->section || strcmp(f->section, "air.static_init"))
          continue;
       if (f->num_args) {
@@ -3946,6 +4002,29 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
          *error = ralloc_asprintf(mem_ctx, "reader: %s", read_error);
       ralloc_free(ctx);
       return NULL;
+   }
+
+   /* (11-29) the linked modules, read now, and every module's globals and functions in one list (gl, mods) */
+   {
+      unsigned nl = options ? options->num_linked : 0, ng = c.m->num_globals;
+      c.linked_modules = rzalloc_array(ctx, const struct air_module *, MAX2(nl, 1));
+      c.mods = rzalloc_array(ctx, const struct air_module *, nl + 1);
+      c.mods[c.num_mods++] = c.m;
+      for (unsigned k = 0; k < nl; k++) {
+         const char *err = NULL;
+         c.linked_modules[k] = air_module_read(ctx, options->linked[k].bitcode, options->linked[k].size, &err);
+         if (c.linked_modules[k]) {
+            c.mods[c.num_mods++] = c.linked_modules[k];
+            ng += c.linked_modules[k]->num_globals;
+         }
+      }
+      c.gl = rzalloc_array(ctx, const struct air_global *, MAX2(ng, 1));
+      c.gl_mod = rzalloc_array(ctx, const struct air_module *, MAX2(ng, 1));
+      for (unsigned mi = 0; mi < c.num_mods; mi++)
+         for (unsigned i = 0; i < c.mods[mi]->num_globals; i++) {
+            c.gl[c.num_gl] = c.mods[mi]->globals[i];
+            c.gl_mod[c.num_gl++] = c.mods[mi];
+         }
    }
 
    const struct air_md *entry = NULL;

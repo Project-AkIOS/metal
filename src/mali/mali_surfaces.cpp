@@ -1322,6 +1322,7 @@ hakios_metal_program_specialize(hakios_metal_program *base, const void *fs_bitco
         p->vertex_descriptor = base->vertex_descriptor;
         p->blend_equation = base->blend_equation;
         p->vs_bitcode = base->vs_bitcode;
+        p->linked = base->linked;                   // (11-29) its base's linked functions
         p->vs_constants = base->vs_constants;
         p->fetch = base->fetch;
         p->fetch_described = base->fetch_described;
@@ -1376,8 +1377,10 @@ hakios_metal_program_specialize(hakios_metal_program *base, const void *fs_bitco
     uint64_t key = cacheKey(p->vs_bitcode.data(), p->vs_bitcode.size(), p->vs_constants, p->fs_bitcode.data(),
                             p->fs_bitcode.size(), keyedConstants(p, p->fs_constants), p->color_format,
                             p->fetch_described ? &p->fetch : nullptr, blended ? &p->shader_blend : nullptr);
+    key = withLinked(key, p);
     if (!cacheLoad(key, &vs, &fs)) {
         KnownNow known(p);
+        LinkedNow linkedNow(p);
         int r = p->fetch_described ?
             mali_vertex_compile(p->vs_bitcode.data(), p->vs_bitcode.size(), p->vs_constants.data(), p->vs_constants.size(),
                                 &p->fetch, &vs, why, sizeof(why)) :

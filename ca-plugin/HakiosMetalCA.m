@@ -1774,6 +1774,7 @@ hm_ca_nearest(NSString *frag)
 static bool hm_boot_arg_set(const char *what);
 /* (weak: the Adreno build of hakios-metal has no such call) */
 extern unsigned hakios_metal_bitcode_constant_count(const void *bitcode, size_t size) __attribute__((weak_import));
+extern void hakios_metal_linked_functions(const void *const *bitcode, const size_t *sizes, unsigned count) __attribute__((weak_import));
 
 /* The module to compile for FUNCTION (of the pipeline labelled PIPELINE, vertex stage or not): its variant when
  * CoreAnimation's labels name one, else what the function itself has. */
@@ -3972,6 +3973,70 @@ hm_compile_queue(void)
 		hakios_metal_constant vsConstants[64], fsConstants[64];
 		unsigned vsCount = hm_function_constants(vs, vsConstants, 64), fsCount = hm_function_constants(fs, fsConstants, 64);
 
+		/* (11-29) MTLLinkedFunctions: the visible functions the stages call (iOS 27's icon effects -- custom_fn,
+		 * custom_blend), their bitcode handed to the core for this program; refused calls named them before */
+		{
+			NSMutableArray *linkedAir = [NSMutableArray array];
+			NSMutableString *linkedNames = [NSMutableString string];
+			for (NSString *stageKey in @[@"vertexLinkedFunctions", @"fragmentLinkedFunctions"]) {
+				if (![descriptor respondsToSelector:NSSelectorFromString(stageKey)]) continue;
+				id linked = [descriptor valueForKey:stageKey];
+				for (NSString *listKey in @[@"functions", @"privateFunctions"]) {
+					if (linked == nil || ![linked respondsToSelector:NSSelectorFromString(listKey)]) continue;
+					for (id f in (NSArray *)[linked valueForKey:listKey]) {
+						NSData *air = [f respondsToSelector:bitcode] ? hm_bitcode_for(f, nil, NO) : nil;
+						if ([air length] == 0) continue;
+						[linkedAir addObject:air];
+						[linkedNames appendFormat:@" %@", [f name]];
+						hm_dump_function("linked", f, "metal_dump=fn", NULL, 0);
+					}
+				}
+			}
+			const void *bc[16];
+			size_t sz[16];
+			unsigned n = 0;
+			for (NSData *air in linkedAir) {
+				if (n == 16) break;
+				bc[n] = [air bytes];
+				sz[n++] = [air length];
+			}
+			if (n != 0) {
+				/* (11-29) boot-arg metal_linked_skip=NAME,NAME (or *): such a fragment function's linked pipeline is
+				 * refused as before linking existed -- for finding which one hangs the GPU */
+				char args[1024] = {0};
+				size_t asz = sizeof(args) - 1;
+				const char *at = NULL;
+				/* (11-29) OPT-IN for now (boot-arg metal_linked=1): with them, iOS 27's icon effects hang the GPU (every
+				 * queue blocked on a fragment job that never ends; HANDOFF 11-29) -- until that draw is found, a linked
+				 * pipeline is refused as before */
+				BOOL linkedOn = sysctlbyname("kern.bootargs", args, &asz, NULL, 0) == 0 && strstr(args, "metal_linked=1") != NULL;
+				if (!linkedOn) {
+					if (hakios_metal_linked_functions != NULL) hakios_metal_linked_functions(NULL, NULL, 0);
+					return [self hakiosRefuse:error what:"a render pipeline"
+							      why:[NSString stringWithFormat:@"%@ links visible functions (boot-arg metal_linked=1 links them)", [fs name]]];
+				}
+				if ((at = strstr(args, "metal_linked_skip=")) != NULL) {
+					at += strlen("metal_linked_skip=");
+					const char *fname = [[fs name] UTF8String];
+					BOOL skip = *at == '*';
+					for (const char *q = at; !skip && fname != NULL && *q != '\0' && *q != ' '; q += strcspn(q, ", ") + (q[strcspn(q, ", ")] == ',')) {
+						size_t len = strcspn(q, ", ");
+						skip = strlen(fname) == len && strncmp(q, fname, len) == 0;
+					}
+					if (skip) {
+						if (hakios_metal_linked_functions != NULL) hakios_metal_linked_functions(NULL, NULL, 0);
+						return [self hakiosRefuse:error what:"a render pipeline"
+								      why:[NSString stringWithFormat:@"%@ links visible functions (refused by metal_linked_skip)", [fs name]]];
+					}
+				}
+			}
+			if (hakios_metal_linked_functions != NULL) hakios_metal_linked_functions(bc, sz, n);
+			if (n != 0) {
+				static int said;
+				if (said++ < 8) hm_print("pipeline %s + %s links%s\n", [[vs name] UTF8String], [[fs name] UTF8String],
+							 [linkedNames UTF8String]);
+			}
+		}
 		program = hakios_metal_program_new_bitcode_constants([vsAir bytes], [vsAir length], vsConstants, vsCount, fsAir != nil ? [fsAir bytes] : NULL,
 								     fsAir != nil ? [fsAir length] : 0,
 								     fsConstants, fsCount, format);

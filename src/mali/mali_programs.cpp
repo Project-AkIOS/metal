@@ -319,6 +319,33 @@ cacheStore(uint64_t key, const mali_kernel_binary &vs, const mali_kernel_binary 
 }
 } }  // namespace mali, extern "C++"
 
+// (11-29) MTLLinkedFunctions: the plug-in names a pipeline's linked functions just before it makes the program
+static thread_local std::vector<std::vector<uint8_t>> tPendingLinked;
+
+extern "C" void
+hakios_metal_linked_functions(const void *const *bitcode, const size_t *sizes, unsigned count)
+{
+    tPendingLinked.clear();
+    for (unsigned i = 0; i < count; i++) {
+        if (bitcode[i] != nullptr && sizes[i] != 0) {
+            tPendingLinked.emplace_back((const uint8_t *)bitcode[i], (const uint8_t *)bitcode[i] + sizes[i]);
+        }
+    }
+}
+
+extern "C++" uint64_t
+withLinked(uint64_t key, const hakios_metal_program *p)
+{
+    if (p->linked.empty()) return key;
+    uint64_t h = key ^ 0x6c696e6b65640000ull;       // ("linked")
+    for (const std::vector<uint8_t> &m : p->linked) {
+        uint64_t n = m.size();
+        fnv(h, &n, sizeof(n));
+        fnv(h, m.data(), m.size());
+    }
+    return h;
+}
+
 hakios_metal_program *
 hakios_metal_program_new_bitcode_constants(const void *vs_bitcode, size_t vs_size, const hakios_metal_constant *vs_constants,
     unsigned vs_count, const void *fs_bitcode, size_t fs_size, const hakios_metal_constant *fs_constants, unsigned fs_count,
@@ -342,8 +369,10 @@ hakios_metal_program_new_bitcode_constants(const void *vs_bitcode, size_t vs_siz
         fc[i] = { fs_constants[i].index, fs_constants[i].bits };
     }
     auto *p = new hakios_metal_program;
+    p->linked.swap(tPendingLinked);         // (11-29) its linked functions, if the plug-in named any
+    tPendingLinked.clear();
     auto t0 = std::chrono::steady_clock::now();
-    uint64_t key = cacheKey(vs_bitcode, vs_size, vc, fs_bitcode, fs_size, fc, color_pixel_format, nullptr);
+    uint64_t key = withLinked(cacheKey(vs_bitcode, vs_size, vc, fs_bitcode, fs_size, fc, color_pixel_format, nullptr), p);
     auto t1 = std::chrono::steady_clock::now();
     bool found = cacheLoad(key, &p->vs, &p->fs);
     auto t2 = std::chrono::steady_clock::now();
@@ -364,6 +393,7 @@ hakios_metal_program_new_bitcode_constants(const void *vs_bitcode, size_t vs_siz
         return nullptr;
     }
     if (!found) {
+        LinkedNow linkedNow(p);
         if (mali_stage_compile(vs_bitcode, vs_size, vc.data(), vs_count, 0, nullptr, &p->vs, why, sizeof(why)) != 0 ||
             (depth_only ? mali_depth_only_fragment_compile(&p->vs, &p->fs, why, sizeof(why))
                         : mali_stage_compile(fs_bitcode, fs_size, fc.data(), fs_count, 1, &p->vs, &p->fs, why, sizeof(why))) != 0) {
@@ -557,8 +587,10 @@ compileFetch(hakios_metal_program *p)
     uint64_t key = cacheKey(p->vs_bitcode.data(), p->vs_bitcode.size(), p->vs_constants, p->fs_bitcode.data(),
                             p->fs_bitcode.size(), keyedConstants(p, p->fs_constants), p->color_format,
                             p->fetch_described ? &p->fetch : nullptr, blended ? &p->shader_blend : nullptr);
+    key = withLinked(key, p);
     if (!cacheLoad(key, &vs, &fs)) {
         KnownNow known(p);
+        LinkedNow linkedNow(p);
         int r = p->fetch_described ?
             mali_vertex_compile(p->vs_bitcode.data(), p->vs_bitcode.size(), p->vs_constants.data(), p->vs_constants.size(),
                                 &p->fetch, &vs, why, sizeof(why)) :

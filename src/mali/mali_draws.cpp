@@ -850,6 +850,60 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
         m.blend[2] = (reads && !(m.rt1 & kRtRaw) ? 2u : 1u) | 3 << 3 | i << 16;
         m.blend[3] = rtBlend(m.rt1);
     }
+    {
+        // (11-29) boot-arg metal_drawsay=NAME: each draw of a program whose name has NAME in it, as it is submitted --
+        // its targets (format, missing/untouched/written), blend words, textures, samplers and thread storage (a hung
+        // pass never completes, so mdsay's after-the-fact lines never come)
+        static char want[64] = "";
+        static std::once_flag once;
+        std::call_once(once, [] {
+            char args[1024] = {0};
+            size_t size = sizeof(args) - 1;
+            const char *at;
+            if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 && (at = strstr(args, "metal_drawsay=")) != nullptr) {
+                at += strlen("metal_drawsay=");
+                size_t n = strcspn(at, " ");
+                if (n >= sizeof(want)) n = sizeof(want) - 1;
+                memcpy(want, at, n);
+                want[n] = 0;
+            }
+        });
+        // (11-29) boot-arg metal_opaque=NAME: such draws' first target written opaque (no blending), for bisecting
+        static char opaque[64] = "";
+        static std::once_flag once2;
+        std::call_once(once2, [] {
+            char args[1024] = {0};
+            size_t size = sizeof(args) - 1;
+            const char *at;
+            if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 && (at = strstr(args, "metal_opaque=")) != nullptr) {
+                at += strlen("metal_opaque=");
+                size_t n = strcspn(at, " ");
+                if (n >= sizeof(opaque)) n = sizeof(opaque) - 1;
+                memcpy(opaque, at, n);
+                opaque[n] = 0;
+            }
+        });
+        if (opaque[0] && p->name[0] && strstr(p->name, opaque)) {
+            dj.blend[0] = 1u << 9;
+            dj.blend[1] = 0x132 | 0x132 << 12 | 0xfu << 28;
+            dj.blend[2] = 1u | 3 << 3;
+        }
+        if (want[0] && p->name[0] && strstr(p->name, want)) {
+            char line[900];
+            int at = snprintf(line, sizeof(line), "hakios-metal: drawsay %s: rt0 fmt %u %ux%u rt1 %08x blend %x %x %x %x; %u targets",
+                p->name, t->format, t->width, t->height, dj.rt1, dj.blend[0], dj.blend[1], dj.blend[2], dj.blend[3], rts);
+            for (unsigned i = 1; i < rts && at < (int)sizeof(line) - 120; i++) {
+                const DrawJob::More &m = dj.more[i - 1];
+                at += snprintf(line + at, sizeof(line) - at, " [%u: %s fmt %u rt1 %08x blend %x %x %x %x w%d l%d ml%d]", i,
+                    m.missing ? "missing" : m.untouched ? "untouched" : "used", m.texture ? m.texture->format : 0, m.rt1,
+                    m.blend[0], m.blend[1], m.blend[2], m.blend[3], m.write, m.load, m.memoryless);
+            }
+            snprintf(line + at, sizeof(line) - at, "; %u textures %u samplers tls %u, fs written 0x%x read 0x%x; load action %u "
+                "store %u, preload %s, dj.load %d\n", dj.texture_count, dj.sampler_count, dj.tls_size, p->fs.rt_written,
+                p->fs.rt_read, pass->load_action, pass->store_action, pre ? pre->name : "none", (int)dj.load);
+            fputs(line, stderr);
+        }
+    }
     // Metal's point, line, line strip, triangle, triangle strip as Mali's draw modes (genxml v10 "Draw Mode")
     static const unsigned kDrawModes[5] = { 1, 2, 4, 8, 10 };
     dj.mode = kDrawModes[primitive];

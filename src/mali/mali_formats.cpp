@@ -118,6 +118,12 @@ rtFormat(unsigned f, uint32_t &rt1)
     // colour format 20 -- Mesa's BFMT_FLOAT(R11G11B10_FLOAT, RG11F_B10F) for this architecture), four bytes a pixel
     // like the rest; the blend's memory format the texture's (89), its clear the packed word (rtClear)
     case 92: wb = 20; bgra = false; flt = true; break;
+    // RGB10A2Unorm / BGR10A2Unorm (11-29: what iconservicesagent renders app icons into -- every such draw and clear was
+    // refused, the icons drawn some other way): the tile buffer's R10G10B10A2 (internal format 2, Mesa's blendable
+    // R10G10B10A2_UNORM / B10G10R10A2_UNORM), written back as R10G10B10A2 (24), the blend's memory format RGB10_A2 TB
+    // (rtBlend), its clear packed 10.0 10.0 10.0 2.0 (pan_clear.c's tib_layouts; rtClear)
+    case 90: wb = 24; bgra = false; break;
+    case 94: wb = 24; bgra = true; break;
     default: return false;
     }
     uint32_t swizzle = bgra ? (2 | 1 << 3 | 0 << 6 | 3 << 9) : (0 | 1 << 3 | 2 << 6 | 3 << 9);

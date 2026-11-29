@@ -295,6 +295,10 @@ hakios_metal_program *hakios_metal_program_new_bitcode(const void *vs_bitcode, s
 /* ...each function specialised by its own constants, as each MTLFunction of a pipeline carries its own. FS_BITCODE
  * NULL (or FS_SIZE 0) is a pipeline with no fragment function: a built-in one that writes nothing is drawn, so only
  * depth and stencil come out (a depth-only pass's pipeline). */
+/* (11-29) the next program this thread makes links these functions (MTLLinkedFunctions: each an air.visible
+ * function's bitcode): a call its stages make of NAME.MTL_VISIBLE_FN_REF is NAME's body. Taken by that program;
+ * count 0 clears. */
+void hakios_metal_linked_functions(const void *const *bitcode, const size_t *sizes, unsigned count);
 hakios_metal_program *hakios_metal_program_new_bitcode_constants(const void *vs_bitcode, size_t vs_size,
     const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format);

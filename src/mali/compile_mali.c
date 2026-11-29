@@ -43,6 +43,25 @@
 
 #include "compile_mali.h"
 
+/* (11-29) the pipeline's linked functions (MTLLinkedFunctions) for the compiles this thread does now: set by the core
+ * around each compile of a program that has them (mali_set_linked), handed to the AIR front end */
+static __thread struct air_linked_module mali_linked_buf[16];
+static __thread const struct air_linked_module *mali_linked;
+static __thread unsigned mali_num_linked;
+
+void
+mali_set_linked(const struct mali_linked_module *linked, unsigned count)
+{
+	if (count > 16)
+		count = 16;
+	for (unsigned i = 0; i < count; i++) {
+		mali_linked_buf[i].bitcode = linked[i].bitcode;
+		mali_linked_buf[i].size = linked[i].size;
+	}
+	mali_linked = count ? mali_linked_buf : NULL;
+	mali_num_linked = count;
+}
+
 #define GPU_ID          0xb8a21020ULL
 
 static void
@@ -1107,6 +1126,12 @@ compile_nir(nir_shader *s, mesa_shader_stage want, const void *vs_varyings, stru
 		 * this pass). Without it every position a shader read was half a pixel up and left. */
 		NIR_PASS(_, s, nir_lower_wpos_center);
 	}
+	/* (11-29) LOCALS BACK TO VARIABLES: the front end puts every alloca in scratch (store/load_scratch), out of reach of
+	 * the loop unrolling and the promotion to registers that pan_preprocess_nir does -- iOS 27's icon effects
+	 * (custom_fn: a 5-entry array filled in a loop) ran as a scratch loop and the fragment job never ended (the GPU
+	 * hung, every queue blocked). As variables they unroll and become registers; what stays too big goes back to
+	 * scratch through Mesa's own lowering, sized as it should be. */
+	NIR_PASS(_, s, nir_lower_scratch_to_var);
 	pan_preprocess_nir(s, GPU_ID);
 	if (want != MESA_SHADER_COMPUTE) {
 		/* the stage's inputs and outputs from variables to I/O intrinsics, as gallium panfrost does after
@@ -1478,6 +1503,8 @@ compile_stage(const void *bitcode, size_t size, const struct mali_constant *cons
 		air_options.constants = values;
 		air_options.num_constants = count;
 	}
+	air_options.linked = mali_linked;
+	air_options.num_linked = mali_num_linked;
 	s = air_to_nir(mem, bitcode, size, NULL, &air_options, options, &air_info, &why);
 	if (s == NULL) {
 		say(error, error_size, "the AIR front end: %s", why ? why : "refused");

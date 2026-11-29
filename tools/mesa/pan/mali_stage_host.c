@@ -101,6 +101,35 @@ main(int argc, char **argv)
 		signal(SIGABRT, crashed);
 	}
 	glsl_type_singleton_init_or_ref();
+	if (strcmp(argv[1], "--bc") == 0) {
+		/* (11-29) mali_stage_host --bc VS.bc FS.bc [LINKED.bc ...]: raw modules (as the plug-in's metal_dump=fn prints
+		 * them), the fragment stage linked with the visible functions given, as a pipeline's MTLLinkedFunctions */
+		size_t ls[16];
+		struct mali_linked_module lm[16];
+		unsigned nl = 0;
+		const void *vb2 = os_read_file(argv[2], &vs_size), *fb2 = os_read_file(argv[3], &fs_size);
+		for (int a = 4; a < argc && nl < 16; a++) {
+			lm[nl].bitcode = os_read_file(argv[a], &ls[nl]);
+			lm[nl].size = ls[nl];
+			if (lm[nl].bitcode) nl++;
+		}
+		if (vb2 == NULL || fb2 == NULL) {
+			fprintf(stderr, "mali_stage_host: unreadable module\n");
+			return 1;
+		}
+		mali_set_linked(lm, nl);
+		if (mali_stage_compile(vb2, vs_size, vc, 0, 0, NULL, &vs, why, sizeof(why)) != 0) {
+			printf("vertex: REFUSED: %s\n", why);
+			return 2;
+		}
+		printf("vertex: %zu bytes of code, %u registers, tls %u\n", vs.size, vs.work_regs, vs.tls_size);
+		if (mali_stage_compile(fb2, fs_size, fc, 0, 1, &vs, &fs, why, sizeof(why)) != 0) {
+			printf("fragment: REFUSED: %s\n", why);
+			return 2;
+		}
+		printf("fragment: %zu bytes of code, %u registers, tls %u (%u linked)\n", fs.size, fs.work_regs, fs.tls_size, nl);
+		return 0;
+	}
 	file = os_read_file(argv[1], &size);
 	if (file == NULL || !air_metallib_parse(mem, file, size, &lib, &error)) {
 		fprintf(stderr, "mali_stage_host: %s: %s\n", argv[1], file ? error : "unreadable");

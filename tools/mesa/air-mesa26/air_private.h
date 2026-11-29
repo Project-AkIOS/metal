@@ -78,6 +78,15 @@ struct air_ctx {
    nir_builder b;
 
    const struct air_to_nir_options *options;
+   /* (11-29) the linked modules (options->linked), read when a call first needs one */
+   const struct air_module **linked_modules;
+   /* (11-29) every module's globals, the pipeline's own first, then each linked module's (gl_mod: whose), and every
+    * module (mods[0] the pipeline's): what the global planning, folding and static initializers walk */
+   const struct air_global **gl;
+   const struct air_module **gl_mod;
+   unsigned num_gl;
+   const struct air_module **mods;
+   unsigned num_mods;
    struct air_shader_info *info;
 
    /* translated values, keyed on const struct air_value * */

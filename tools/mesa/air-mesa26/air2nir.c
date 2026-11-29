@@ -431,6 +431,9 @@ report_one(const struct module_ref *mod)
    ralloc_free(ctx);
 }
 
+static struct air_linked_module linked[16];
+static unsigned num_linked;
+
 int
 main(int argc, char **argv)
 {
@@ -438,6 +441,23 @@ main(int argc, char **argv)
    int i = 1;
    while (i < argc && !strcmp(argv[i], "--library"))
       library_wrapper = true, i++;
+   /* (11-29) --link FILE: a linked function's module (MTLLinkedFunctions), as the pipeline links it; repeatable */
+   while (i + 1 < argc && !strcmp(argv[i], "--link")) {
+      FILE *lf = fopen(argv[i + 1], "rb");
+      if (lf && num_linked < 16) {
+         fseek(lf, 0, SEEK_END);
+         long n = ftell(lf);
+         fseek(lf, 0, SEEK_SET);
+         void *b = malloc(n);
+         if (fread(b, 1, n, lf) == (size_t)n) {
+            linked[num_linked].bitcode = b;
+            linked[num_linked++].size = n;
+         }
+      }
+      if (lf)
+         fclose(lf);
+      i += 2;
+   }
    if (i < argc && !strcmp(argv[i], "--ll"))
       mode = LL, i++;
    else if (i < argc && !strcmp(argv[i], "--list"))
@@ -526,7 +546,8 @@ main(int argc, char **argv)
          e = *end == ',' ? end + 1 : end;
       }
       struct air_to_nir_options options = { .constants = fc, .num_constants = num_fc,
-                                        .library_wrapper = library_wrapper };
+                                        .library_wrapper = library_wrapper,
+                                        .linked = linked, .num_linked = num_linked };
       struct air_shader_info info;
       nir_shader *nir = air_to_nir(ctx, mods[k].bitcode, mods[k].size, NULL, &options,
                                    &default_options, &info, &err);
