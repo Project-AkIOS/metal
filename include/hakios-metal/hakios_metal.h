@@ -322,6 +322,9 @@ unsigned hakios_metal_program_seen_contents(hakios_metal_program *base, unsigned
  * an uber shader too big to compile whole that reads a constant buffer of 256 bytes at most -- the program is made,
  * its draws are refused, only hakios_metal_program_specialize's programs of it draw */
 unsigned hakios_metal_program_stage_words(hakios_metal_program *program, unsigned stage);
+/* (11-29) nonzero when PROGRAM's fragment stage was deferred (too big to compile whole: only its specialisations for the
+ * contents of its constant buffer are compiled, hakios_metal_program_specialize); its own draws are refused */
+int hakios_metal_program_deferred(hakios_metal_program *program);
 void hakios_metal_program_free(hakios_metal_program *program);
 /* the buffers made from the kernel and those taken again from a queue's pool since the last call, and the bytes made */
 void hakios_metal_buffer_counts(unsigned *made, unsigned *reused, unsigned long long *bytes);

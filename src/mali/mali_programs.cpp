@@ -446,6 +446,12 @@ hakios_metal_program_stage_words(hakios_metal_program *p, unsigned stage)
     return p == nullptr ? 0 : (unsigned)((stage == 0 ? p->vs.size : p->fs.size) / 8);
 }
 
+int
+hakios_metal_program_deferred(hakios_metal_program *p)
+{
+    return p != nullptr && p->fs.deferred;
+}
+
 unsigned
 hakios_metal_program_seen_contents(hakios_metal_program *base, unsigned binding, void *bytes, size_t each,
     unsigned *lengths, unsigned max)

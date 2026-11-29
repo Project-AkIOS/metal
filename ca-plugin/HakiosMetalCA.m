@@ -1335,6 +1335,8 @@ HM_REFUSES_OUT_LOUD
 	unsigned _fsConstantCount;
 	int _specBinding;
 	unsigned _specLength;
+	uint8_t _specMask[32];          /* (11-29) the control bytes of the deciding buffer (hakios_metal_program_control_mask) */
+	BOOL _specMasked;
 	NSMutableDictionary *_specialised;
 	char _standIn[256];                 /* not empty: a stand-in, no program -- why it could not be built (hm_stand_in) */
 }
@@ -1775,6 +1777,7 @@ static bool hm_boot_arg_set(const char *what);
 /* (weak: the Adreno build of hakios-metal has no such call) */
 extern unsigned hakios_metal_bitcode_constant_count(const void *bitcode, size_t size) __attribute__((weak_import));
 extern void hakios_metal_linked_functions(const void *const *bitcode, const size_t *sizes, unsigned count) __attribute__((weak_import));
+extern int hakios_metal_program_deferred(hakios_metal_program *program) __attribute__((weak_import));
 
 /* The module to compile for FUNCTION (of the pipeline labelled PIPELINE, vertex stage or not): its variant when
  * CoreAnimation's labels name one, else what the function itself has. */
@@ -9343,6 +9346,8 @@ HM_REFUSES_OUT_LOUD
 	memcpy(_fsConstants, real->_fsConstants, sizeof(_fsConstants));
 	_fsConstantCount = real->_fsConstantCount;
 	_specLength = real->_specLength;
+	memcpy(_specMask, real->_specMask, sizeof(_specMask));
+	_specMasked = real->_specMasked;
 	_specialised = [[NSMutableDictionary alloc] init];
 	__atomic_store_n(&_specBinding, real->_specBinding, __ATOMIC_RELEASE);
 }
@@ -9370,7 +9375,11 @@ hm_spec_off(void)
 - (void)hakiosKeepFragment:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count
 {
 	_specBinding = -1;
-	if (hm_spec_off() || hakios_metal_program_stage_words(_program, 1) < 4096) return;
+	/* (11-29) A DEFERRED fragment stage too: it has no code of its own (0 words), so it never passed the size test and was
+	 * never specialised -- every draw of it refused (backboardd's glass VfxXgh+A3Xghfc: ~2300 draws in three minutes of
+	 * Control Center, its buttons without their glyphs) */
+	const BOOL deferred = hakios_metal_program_deferred != NULL && hakios_metal_program_deferred(_program);
+	if (hm_spec_off() || (hakios_metal_program_stage_words(_program, 1) < 4096 && !deferred)) return;
 	for (unsigned i = 0; i < hakios_metal_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
@@ -9380,7 +9389,16 @@ hm_spec_off(void)
 			_specLength = size;
 		}
 	}
+	if (deferred) {
+		static int said;
+		if (said++ < 16) hm_print("keep fragment: %s is deferred: %u fragment resources, specialising on buffer %d (%u bytes)\n",
+					 hakios_metal_program_name(_program), hakios_metal_program_resource_count(_program, 1), _specBinding, _specLength);
+	}
 	if (_specBinding < 0) return;
+	/* (11-29) a content is only its control bytes (the others zeroed): CoreAnimation's glass writes colours and opacities
+	 * into the same 52 bytes every frame, and keyed on all of them the 64 contents a pipeline may have were used up at
+	 * once -- every later draw refused. The core compiles by the control bytes alone anyway. */
+	_specMasked = hakios_metal_program_control_mask(_program, (unsigned)_specBinding, _specMask) == 1;
 	_fsAir = [air retain];
 	_fsConstantCount = count < 64 ? count : 64;
 	memcpy(_fsConstants, constants, _fsConstantCount * sizeof(*constants));
@@ -9395,12 +9413,32 @@ hm_spec_off(void)
 	static dispatch_queue_t compiling;
 	static dispatch_once_t once;
 
-	if (__atomic_load_n(&_specBinding, __ATOMIC_ACQUIRE) < 0 || (unsigned)_specBinding >= count || buffers[_specBinding] == NULL ||
-	    _program == NULL) return _program;
+	const int sb = __atomic_load_n(&_specBinding, __ATOMIC_ACQUIRE);
+	if (sb < 0 || (unsigned)sb >= count || buffers[sb] == NULL || _program == NULL) {
+		static int said;
+		if (_program != NULL && hakios_metal_program_deferred != NULL && hakios_metal_program_deferred(_program) && said++ < 12)
+			hm_print("program for %s: not specialised: binding %d, %u buffers bound, buffer %s\n", hakios_metal_program_name(_program), sb,
+				 count, sb >= 0 && (unsigned)sb < count ? (buffers[sb] ? "there" : "NULL") : "out of range");
+		return _program;
+	}
 	const uint8_t *bytes = (const uint8_t *)hakios_metal_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = hakios_metal_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
-	if (bytes == NULL || at > length || length - at < _specLength) return _program;
-	NSData *key = [NSData dataWithBytes:bytes + at length:_specLength];
+	if (bytes == NULL || at > length || length - at < _specLength) {
+		static int said2;
+		if (said2++ < 12) hm_print("program for %s: not specialised: buffer %d contents %p, length %llu, offset %llu, need %u\n",
+					   hakios_metal_program_name(_program), _specBinding, bytes, length, at, _specLength);
+		return _program;
+	}
+	NSData *key;
+	if (_specMasked) {
+		uint8_t masked[256];
+		for (unsigned i = 0; i < _specLength && i < 256; i++) {
+			masked[i] = (_specMask[i / 8] & (1u << (i % 8))) ? bytes[at + i] : 0;
+		}
+		key = [NSData dataWithBytes:masked length:_specLength];
+	} else {
+		key = [NSData dataWithBytes:bytes + at length:_specLength];
+	}
 	hakios_metal_program *found = _program;
 	BOOL start = NO;
 
@@ -9413,6 +9451,12 @@ hm_spec_off(void)
 			[_specialised setObject:[NSNull null] forKey:key];
 			start = YES;
 		}
+	}
+	if (found == _program && !start) {
+		static int said3;
+		if (hakios_metal_program_deferred != NULL && hakios_metal_program_deferred(_program) && said3++ < 12)
+			hm_print("program for %s: not specialised: %lu contents, this one %s\n", hakios_metal_program_name(_program),
+				 (unsigned long)[_specialised count], [_specialised count] >= 64 ? "past the 64" : "compiling or failed");
 	}
 	if (start) {
 		dispatch_once(&once, ^{
