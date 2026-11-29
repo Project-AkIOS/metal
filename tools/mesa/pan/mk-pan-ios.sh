@@ -28,6 +28,10 @@ mkdir -p "$B/$OUT"
 cd "$B"
 [ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
 [ -d mesa-$VERSION ] || tar xJf mesa-$VERSION.tar.xz
+# fixes from Mesa main the release lacks (tools/mesa/upstream/README.md): each applied once, skipped when already in
+for p in "$ROOT"/tools/mesa/upstream/*.patch; do
+	patch -s -d mesa-$VERSION -p1 -R --dry-run < "$p" >/dev/null 2>&1 || patch -s -d mesa-$VERSION -p1 -N < "$p"
+done
 # panfrost's OpenCL precompiler (src/panfrost/clc) runs a host program against panfrost's own libraries, which a cross
 # build cannot have: it is for the drivers (libpan's kernels), not the compiler, so only the drivers take it in
 python3 - mesa-$VERSION/src/panfrost/meson.build <<'PY'

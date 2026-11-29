@@ -18,6 +18,10 @@ mkdir -p "$B"
 cd "$B"
 [ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
 [ -d mesa-$VERSION ] || tar xJf mesa-$VERSION.tar.xz
+# fixes from Mesa main the release lacks (tools/mesa/upstream/README.md): each applied once, skipped when already in
+for p in "$ROOT"/tools/mesa/upstream/*.patch; do
+	patch -s -d mesa-$VERSION -p1 -R --dry-run < "$p" >/dev/null 2>&1 || patch -s -d mesa-$VERSION -p1 -N < "$p"
+done
 # our AIR front end (tools/mesa/air) and the one line of meson that reaches it, as tools/mk-mesa.sh does for 25.0.7
 rm -rf mesa-$VERSION/src/compiler/air
 # tools/mesa/air-mesa26: the front end the Mali build links (Mesa 26 names); tools/mesa/air, merged from upstream, still has
