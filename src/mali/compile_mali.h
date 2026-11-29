@@ -101,6 +101,9 @@ struct mali_kernel_binary {
 	 * (compile_mali.c's control_mask); the rest stay loads at run time */
 	unsigned control_binding;
 	uint8_t control[32];
+	/* (11-29) a fragment function's effects on depth/stencil and coverage (Mesa's pan_shader_info.fs): what the draw's
+	 * pixel-kill and Z/S-update modes and the depth source follow (pan_earlyzs) */
+	unsigned writes_depth, writes_stencil, can_discard, writes_coverage, writes_global;
 };
 
 struct mali_constant {

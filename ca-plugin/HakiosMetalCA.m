@@ -4006,14 +4006,12 @@ hm_compile_queue(void)
 				char args[1024] = {0};
 				size_t asz = sizeof(args) - 1;
 				const char *at = NULL;
-				/* (11-29) OPT-IN for now (boot-arg metal_linked=1): with them, iOS 27's icon effects hang the GPU (every
-				 * queue blocked on a fragment job that never ends; HANDOFF 11-29) -- until that draw is found, a linked
-				 * pipeline is refused as before */
-				BOOL linkedOn = sysctlbyname("kern.bootargs", args, &asz, NULL, 0) == 0 && strstr(args, "metal_linked=1") != NULL;
-				if (!linkedOn) {
+				/* (11-29) boot-arg metal_linked=0: a linked pipeline refused as before linking existed */
+				BOOL linkedOff = sysctlbyname("kern.bootargs", args, &asz, NULL, 0) == 0 && strstr(args, "metal_linked=0") != NULL;
+				if (linkedOff) {
 					if (hakios_metal_linked_functions != NULL) hakios_metal_linked_functions(NULL, NULL, 0);
 					return [self hakiosRefuse:error what:"a render pipeline"
-							      why:[NSString stringWithFormat:@"%@ links visible functions (boot-arg metal_linked=1 links them)", [fs name]]];
+							      why:[NSString stringWithFormat:@"%@ links visible functions (boot-arg metal_linked=0)", [fs name]]];
 				}
 				if ((at = strstr(args, "metal_linked_skip=")) != NULL) {
 					at += strlen("metal_linked_skip=");

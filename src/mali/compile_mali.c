@@ -1077,6 +1077,19 @@ link_varyings(nir_shader *s, const struct air_shader_info *info, const void *vs_
 	}
 }
 
+/* (11-29) boot-arg metal_nodepthout (a test) */
+static bool
+getenv_bootarg_nodepthout(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_nodepthout") != NULL;
+	}
+	return on;
+}
+
 static int
 compile_nir(nir_shader *s, mesa_shader_stage want, const void *vs_varyings, struct mali_kernel_binary *out, char *error,
     size_t error_size)
@@ -1131,7 +1144,29 @@ compile_nir(nir_shader *s, mesa_shader_stage want, const void *vs_varyings, stru
 	 * (custom_fn: a 5-entry array filled in a loop) ran as a scratch loop and the fragment job never ended (the GPU
 	 * hung, every queue blocked). As variables they unroll and become registers; what stays too big goes back to
 	 * scratch through Mesa's own lowering, sized as it should be. */
+	if (want == MESA_SHADER_FRAGMENT) {
+		/* (11-29) the fragment function's depth/stencil/coverage outputs and discard, read off it as the front end made
+		 * it (shader_out variables, uses_discard) -- what the draw's early-ZS modes follow (mali_draws.cpp) */
+		nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+		out->writes_depth = out->writes_stencil = out->writes_coverage = 0;
+		nir_foreach_shader_out_variable(var, s) {
+			if (var->data.location == FRAG_RESULT_DEPTH) out->writes_depth = 1;
+			if (var->data.location == FRAG_RESULT_STENCIL) out->writes_stencil = 1;
+			if (var->data.location == FRAG_RESULT_SAMPLE_MASK) out->writes_coverage = 1;
+		}
+		out->can_discard = s->info.fs.uses_discard;
+		out->writes_global = s->info.writes_memory;
+	}
 	NIR_PASS(_, s, nir_lower_scratch_to_var);
+	if (want == MESA_SHADER_FRAGMENT && getenv_bootarg_nodepthout()) {
+		/* (11-29, a test: boot-arg metal_nodepthout) the fragment function's depth output dropped */
+		nir_foreach_shader_out_variable(var, s) {
+			if (var->data.location == FRAG_RESULT_DEPTH) {
+				var->data.mode = nir_var_shader_temp;
+			}
+		}
+		NIR_PASS(_, s, nir_fixup_deref_modes);
+	}
 	pan_preprocess_nir(s, GPU_ID);
 	if (want != MESA_SHADER_COMPUTE) {
 		/* the stage's inputs and outputs from variables to I/O intrinsics, as gallium panfrost does after
@@ -1345,6 +1380,15 @@ compile_nir(nir_shader *s, mesa_shader_stage want, const void *vs_varyings, stru
 	}
 	out->tls_size = info.tls_size;
 	out->wls_size = info.wls_size;
+	if (want == MESA_SHADER_FRAGMENT) {
+		/* (with what compile_nir read off the shader before lowering: Mesa's info had writes_depth 0 for a shader with
+		 * a ZS_EMIT -- its outputs_written did not have the depth when pan_shader_update_info looked) */
+		out->writes_depth |= info.fs.writes_depth;
+		out->writes_stencil |= info.fs.writes_stencil;
+		out->can_discard |= info.fs.can_discard;
+		out->writes_coverage |= info.fs.writes_coverage;
+		out->writes_global |= info.writes_global;
+	}
 	if (want == MESA_SHADER_VERTEX) {
 		out->idvs = info.vs.idvs;
 		out->secondary_offset = info.vs.secondary_enable ? info.vs.secondary_offset : 0;

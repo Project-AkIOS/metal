@@ -902,6 +902,11 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
                 "store %u, preload %s, dj.load %d\n", dj.texture_count, dj.sampler_count, dj.tls_size, p->fs.rt_written,
                 p->fs.rt_read, pass->load_action, pass->store_action, pre ? pre->name : "none", (int)dj.load);
             fputs(line, stderr);
+            fprintf(stderr, "hakios-metal: drawsay %s: zs %d has_z %d z fmt %u %ux%u ml %d, depth state %d write %d cmp %u; "
+                "fs writes z %u s %u discard %u; dcd0 %08x zsd0 %08x zsd4 %08x\n", p->name, (int)dj.zs, (int)dj.has_z,
+                pass->depth ? pass->depth->format : 0, pass->depth ? pass->depth->width : 0, pass->depth ? pass->depth->height : 0,
+                pass->depth ? (int)pass->depth->memoryless : -1, (int)pass->depth_state_set, (int)pass->depth_write,
+                pass->depth_compare, p->fs.writes_depth, p->fs.writes_stencil, p->fs.can_discard, dj.dcd0, dj.zsd[0], dj.zsd[4]);
         }
     }
     // Metal's point, line, line strip, triangle, triangle strip as Mali's draw modes (genxml v10 "Draw Mode")
@@ -930,6 +935,26 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
         // a depth or stencil test or write: pixels killed weakly early, Z/S updated late (a fragment the shader
         // discards must not write them; whether a shader discards is not tracked here)
         dj.dcd0 |= 2u << 2 | 3u << 4;
+    }
+    {
+        // (11-29) THE FRAGMENT FUNCTION'S OWN DEPTH/STENCIL (Mesa's pan_earlyzs): one that writes depth or stencil
+        // (ZS_EMIT) has its pixels killed and Z/S updated FORCE LATE, its depth taken from the shader (the Z/S
+        // descriptor's depth source 3) -- left at force early, the Z/S unit waited for a value the shader gives only
+        // later: iOS 27's glass highlight (primitive_custom:glassHighlight, [[depth(any)]]) hung the GPU at every icon.
+        // Discard or a coverage write with Z/S written: a late update; memory written: a late kill.
+        const bool fs_zs = p->fs.writes_depth || p->fs.writes_stencil;
+        const bool zs_written = dj.zs && ((dj.zsd[4] & 1u << 27) || (dj.zsd[0] >> 31));
+        unsigned kill = (dj.dcd0 >> 2) & 3, update = (dj.dcd0 >> 4) & 3;
+        if (fs_zs) {
+            kill = update = 3;
+        } else {
+            if ((p->fs.can_discard || p->fs.writes_coverage) && zs_written) update = 3;
+            if (p->fs.writes_global) kill = 3;
+        }
+        dj.dcd0 = (dj.dcd0 & ~(0xfu << 2)) | kill << 2 | update << 4;
+        if (p->fs.writes_depth && dj.zs) {
+            dj.zsd[4] = (dj.zsd[4] & ~(3u << 25)) | 3u << 25;
+        }
     }
     dj.dcd1 = 0xffff | 1u << 16;
     // (11-12 night) THE READ MASK: the colour targets the fragment function reads from the tile buffer (framebuffer fetch,
