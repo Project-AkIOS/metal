@@ -1083,9 +1083,13 @@ getenv_bootarg_nodepthout(void)
 {
 	static int on = -1;
 	if (on < 0) {
+#ifdef __APPLE__
 		char args[1024] = {0};
 		size_t size = sizeof(args) - 1;
 		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_nodepthout") != NULL;
+#else
+		on = getenv("METAL_NODEPTHOUT") != NULL;   /* (the host build: an environment variable) */
+#endif
 	}
 	return on;
 }

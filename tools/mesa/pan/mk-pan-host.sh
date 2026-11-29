@@ -16,19 +16,14 @@ AKIOS=$(cd "$ROOT/.." && pwd)
 B=$AKIOS/.cache/mesa26
 mkdir -p "$B"
 cd "$B"
-[ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
-[ -d mesa-$VERSION ] || tar xJf mesa-$VERSION.tar.xz
-# fixes from Mesa main the release lacks (tools/mesa/upstream/README.md): each applied once, skipped when already in
-for p in "$ROOT"/tools/mesa/upstream/*.patch; do
-	patch -s -d mesa-$VERSION -p1 -R --dry-run < "$p" >/dev/null 2>&1 || patch -s -d mesa-$VERSION -p1 -N < "$p"
-done
-# our AIR front end (tools/mesa/air) and the one line of meson that reaches it, as tools/mk-mesa.sh does for 25.0.7
-rm -rf mesa-$VERSION/src/compiler/air
-# tools/mesa/air-mesa26: the front end the Mali build links (Mesa 26 names); tools/mesa/air, merged from upstream, still has
-# Mesa 25 names and does not build here. AIR_SRC= for another.
-cp -r "${AIR_SRC:-$ROOT/tools/mesa/air-mesa26}" mesa-$VERSION/src/compiler/air
-grep -q "subdir('air')" mesa-$VERSION/src/compiler/meson.build || patch -s -d mesa-$VERSION -p1 < "$ROOT/tools/mesa/air-frontend.patch"
-[ -f build-host/build.ninja ] || meson setup build-host mesa-$VERSION --buildtype=debugoptimized -Dplatforms= \
+# THE MESA TREE: AkIOS's own (akios/mesa, github.com/Project-AkIOS/mesa) -- the release with our commits on it (the
+# panfrost fixes, the upstream ones, the AIR front end in src/compiler/air); see its AKIOS.md. MESA_TREE= for another.
+SRC=${MESA_TREE:-$AKIOS/mesa}
+if [ ! -f "$SRC/src/compiler/air/air_to_nir.c" ]; then
+	echo "$0: no Mesa tree at $SRC (in akios: git submodule update --init mesa)" >&2
+	exit 1
+fi
+[ -f build-host/build.ninja ] || meson setup build-host "$SRC" --buildtype=debugoptimized -Dplatforms= \
 	-Dgallium-drivers=softpipe -Dvulkan-drivers= -Dtools=panfrost -Dglx=disabled -Degl=disabled -Dgbm=disabled \
 	-Dllvm=disabled -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dzstd=disabled -Dexpat=disabled -Dvalgrind=disabled \
 	-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dlmsensors=disabled -Dbuild-tests=false \

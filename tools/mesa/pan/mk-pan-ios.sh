@@ -26,82 +26,13 @@ OUT=out-ios$SFX
 CROSS=cross-ios$SFX.ini
 mkdir -p "$B/$OUT"
 cd "$B"
-[ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
-[ -d mesa-$VERSION ] || tar xJf mesa-$VERSION.tar.xz
-# fixes from Mesa main the release lacks (tools/mesa/upstream/README.md): each applied once, skipped when already in
-for p in "$ROOT"/tools/mesa/upstream/*.patch; do
-	patch -s -d mesa-$VERSION -p1 -R --dry-run < "$p" >/dev/null 2>&1 || patch -s -d mesa-$VERSION -p1 -N < "$p"
-done
-# panfrost's OpenCL precompiler (src/panfrost/clc) runs a host program against panfrost's own libraries, which a cross
-# build cannot have: it is for the drivers (libpan's kernels), not the compiler, so only the drivers take it in
-python3 - mesa-$VERSION/src/panfrost/meson.build <<'PY'
-import sys
-p = sys.argv[1]; s = open(p).read()
-s = s.replace("if with_gallium_panfrost or with_panfrost_vk or with_tools.contains('panfrost')\n  subdir('clc')",
-              "if with_gallium_panfrost or with_panfrost_vk\n  subdir('clc')")
-open(p, 'w').write(s)
-PY
-# THE REGISTER ALLOCATOR'S PRE-SPILL (11-23): bi_register_allocate spills a shader whose estimated demand is over the
-# register file down to exactly the file's size; the estimate comes before the out-of-SSA and vector lowering, so a big
-# shader (backboardd's compositor uber shaders, once their inline samplers compiled) still did not fit, and the fallback
-# -- a whole allocation, then ONE value spilled, up to 2000 times -- ran for minutes: backboardd never answered SpringBoard
-# (BKSDisplayServicesStart). Such a shader is spilled to 16 registers fewer, so the first allocation fits; one that fits
-# the file is not touched.
-python3 - mesa-$VERSION/src/panfrost/compiler/bifrost/bi_ra.c <<'PY'
-import sys
-p = sys.argv[1]; s = open(p).read()
-old = "         bi_spill_ssa(ctx, regs_to_use);\n"
-new = "         bi_spill_ssa(ctx, regs_to_use > 32 ? regs_to_use - 16 : regs_to_use);   /* (AkIOS: a margin) */\n"
-if new not in s:
-    assert s.count(old) == 1, "bi_ra.c: the pre-spill call changed"
-    s = s.replace(old, new)
-open(p, 'w').write(s)
-PY
-# LOOP BLOCKS TO A FIXED POINT (11-23): find_all_dominated_predecessors always ran num_blocks - 1 rounds over every block,
-# changed or not -- quadratic in the blocks, and the SSA spiller asks it for every loop header: backboardd's compositor
-# shaders kept bi_spill_ssa busy for minutes. It stops at the first round that sets nothing (the same result).
-python3 - mesa-$VERSION/src/panfrost/compiler/bifrost/bifrost_compile.c <<'PY'
-import sys
-p = sys.argv[1]; s = open(p).read()
-old = """   for (uint32_t iter = 0; iter < ctx->num_blocks - 1; ++iter) {
-      bi_foreach_block(ctx, block) {
-         bi_foreach_successor(block, succ) {
-            if ((succ == b || BITSET_TEST(out, succ->index)) &&
-                BITSET_TEST(dominators, block->index)) {
-               BITSET_SET(out, block->index);
-               break;
-            }
-         }
-      }
-   }"""
-new = """   for (uint32_t iter = 0; iter < ctx->num_blocks - 1; ++iter) {
-      bool progress = false;   /* (AkIOS: stop at the fixed point) */
-      bi_foreach_block(ctx, block) {
-         bi_foreach_successor(block, succ) {
-            if ((succ == b || BITSET_TEST(out, succ->index)) &&
-                BITSET_TEST(dominators, block->index)) {
-               if (!BITSET_TEST(out, block->index)) {
-                  BITSET_SET(out, block->index);
-                  progress = true;
-               }
-               break;
-            }
-         }
-      }
-      if (!progress)
-         break;
-   }"""
-if "AkIOS: stop at the fixed point" not in s:
-    assert s.count(old) == 1, "bifrost_compile.c: find_all_dominated_predecessors changed"
-    s = s.replace(old, new)
-open(p, 'w').write(s)
-PY
-# our AIR front end (tools/mesa/air), as mk-pan-host.sh puts it there
-rm -rf mesa-$VERSION/src/compiler/air
-# tools/mesa/air-mesa26: the front end the Mali build links (Mesa 26 names); tools/mesa/air, merged from upstream, still has
-# Mesa 25 names and does not build here. AIR_SRC= for another.
-cp -r "${AIR_SRC:-$ROOT/tools/mesa/air-mesa26}" mesa-$VERSION/src/compiler/air
-grep -q "subdir('air')" mesa-$VERSION/src/compiler/meson.build || patch -s -d mesa-$VERSION -p1 < "$ROOT/tools/mesa/air-frontend.patch"
+# THE MESA TREE: AkIOS's own (akios/mesa, github.com/Project-AkIOS/mesa) -- the release with our commits on it (the
+# panfrost fixes, the upstream ones, the AIR front end in src/compiler/air); see its AKIOS.md. MESA_TREE= for another.
+SRC=${MESA_TREE:-$AKIOS/mesa}
+if [ ! -f "$SRC/src/compiler/air/air_to_nir.c" ]; then
+	echo "$0: no Mesa tree at $SRC (in akios: git submodule update --init mesa)" >&2
+	exit 1
+fi
 cat > $CROSS <<INI
 [binaries]
 c = ['$CC', '-arch', '$ARCH', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
@@ -122,7 +53,7 @@ endian = 'little'
 [properties]
 needs_exe_wrapper = true
 INI
-[ -f $BUILD/build.ninja ] || meson setup $BUILD mesa-$VERSION --cross-file $CROSS --wrap-mode=nofallback \
+[ -f $BUILD/build.ninja ] || meson setup $BUILD "$SRC" --cross-file $CROSS --wrap-mode=nofallback \
 	--buildtype=release -Db_ndebug=true -Dplatforms= -Dgallium-drivers=softpipe -Dvulkan-drivers= -Dglx=disabled \
 	-Degl=disabled -Dgbm=disabled -Dllvm=disabled -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dzstd=disabled \
 	-Dexpat=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dlmsensors=disabled \
