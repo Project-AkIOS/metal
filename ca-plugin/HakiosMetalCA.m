@@ -111,6 +111,7 @@ extern kern_return_t mach_vm_read_overwrite(vm_map_t task, mach_vm_address_t add
 #include <unistd.h>
 
 #include "hakios-metal/hakios_metal.h"
+#include <objc/runtime.h>
 
 /* --- printing ----------------------------------------------------------------------------------------------- */
 
@@ -2092,6 +2093,46 @@ hm_arguments_of(hakios_metal_program *program, unsigned stage)
 - (NSArray *)meshBindings { return @[]; }
 @end
 
+/* (11-30) every capability answer of this device, said once in backboardd: each method of its class chain that takes
+ * no argument, returns a BOOL / integer / float, and whose name asks a capability (supports*, *Supported, *Tier,
+ * max*, min*, has*, is*, *Alignment*, *Count, *Size, *Length); compared between the two plug-ins (boot-arg
+ * metal_capsdump). */
+static void
+hm_caps_dump(id device, void (*say)(const char *, ...))
+{
+	NSMutableDictionary *seen = [NSMutableDictionary dictionary];
+	NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
+	    @"^(supports|max|min|has|is|are|recommended|sparse|argumentBuffers|readWrite|location|peerCount|gpu|barycentric|programmable|query)|Supported$|Tier$|Alignment|Count$|Size$|Length$|Bytes$"
+	    options:0 error:nil];
+	for (Class c = object_getClass(device); c != Nil && c != [NSObject class]; c = class_getSuperclass(c)) {
+		unsigned n = 0;
+		Method *list = class_copyMethodList(c, &n);
+		for (unsigned i = 0; i < n; i++) {
+			SEL sel = method_getName(list[i]);
+			NSString *name = NSStringFromSelector(sel);
+			if ([name containsString:@":"] || [name hasPrefix:@"_"] || seen[name] != nil || method_getNumberOfArguments(list[i]) != 2) continue;
+			if ([re numberOfMatchesInString:name options:0 range:NSMakeRange(0, name.length)] == 0) continue;
+			char rt[16] = { 0 };
+			method_getReturnType(list[i], rt, sizeof(rt));
+			IMP imp = method_getImplementation(list[i]);
+			NSString *value = nil;
+			switch (rt[0]) {
+			case 'B': case 'c': case 'C': value = [NSString stringWithFormat:@"%d", (int)((BOOL (*)(id, SEL))imp)(device, sel)]; break;
+			case 'i': case 'I': case 's': case 'S': value = [NSString stringWithFormat:@"%u", ((unsigned (*)(id, SEL))imp)(device, sel)]; break;
+			case 'q': case 'Q': case 'l': case 'L': value = [NSString stringWithFormat:@"%llu", (unsigned long long)((uint64_t (*)(id, SEL))imp)(device, sel)]; break;
+			case 'f': value = [NSString stringWithFormat:@"%g", ((float (*)(id, SEL))imp)(device, sel)]; break;
+			case 'd': value = [NSString stringWithFormat:@"%g", ((double (*)(id, SEL))imp)(device, sel)]; break;
+			default: continue;
+			}
+			seen[name] = value;
+			say("caps: %s = %s (%s)\n", name.UTF8String, value.UTF8String, class_getName(c));
+		}
+		free(list);
+	}
+}
+
+static void hm_caps_say(const char *f, ...) { char l[400]; va_list ap; va_start(ap, f); vsnprintf(l, sizeof(l), f, ap); va_end(ap); hm_print("%s", l); }
+
 @implementation HakiosMetalDevice
 
 /* Declared at +load because Metal loads this bundle and is therefore already in the process; -initWithAcceleratorPort:
@@ -3244,6 +3285,11 @@ hm_print_callers(const char *what)
 		}
 		HM_ONCE("feature profile %lu: supportsFamily answers YES for%s; maxColorAttachments-limited features follow it\n",
 			(unsigned long)[self featureProfile], yes[0] ? yes : " none");
+		static int capsDumped;
+		if (!capsDumped && hm_boot_arg_set("metal_capsdump") && strcmp(getprogname(), "backboardd") == 0) {
+			capsDumped = 1;
+			hm_caps_dump(self, hm_caps_say);
+		}
 	}
 	id use = descriptor;
 
