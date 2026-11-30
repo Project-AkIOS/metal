@@ -7316,6 +7316,31 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 	char why[256];
 
 	hm_fs_begin(descriptor);
+	{
+		/* (11-30) boot-arg metal_bt16f: who opens a render pass on an RGBA16Float target (the lock-screen clock's
+		 * offscreen passes): the first 8 of a process, each with its callers as image+offset (the clock's decision
+		 * point, to be read in the symbolicated binaries) */
+		static int said;
+		MTLRenderPassColorAttachmentDescriptor *c0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
+		id<MTLTexture> t0 = [c0 texture];
+		if (t0 != nil && [t0 pixelFormat] == MTLPixelFormatRGBA16Float && said < 8 && hm_boot_arg_set("metal_bt16f")) {
+			void *frames[24];
+			int n = backtrace(frames, 24);
+			char line[1400];
+			size_t at = (size_t)snprintf(line, sizeof(line), "bt16f %d: %lux%lu (label %s):", said, (unsigned long)[t0 width],
+			    (unsigned long)[t0 height], [[t0 label] UTF8String] ?: "-");
+			said++;
+			for (int i = 1; i < n && at < sizeof(line) - 64; i++) {
+				Dl_info info;
+				if (dladdr(frames[i], &info) && info.dli_fname != NULL) {
+					const char *base = strrchr(info.dli_fname, '/');
+					at += (size_t)snprintf(line + at, sizeof(line) - at, " %s+%#lx", base ? base + 1 : info.dli_fname,
+					    (unsigned long)((uintptr_t)frames[i] - (uintptr_t)info.dli_fbase));
+				}
+			}
+			hm_print("%s\n", line);
+		}
+	}
 
 	if (!hm_read_render_pass(descriptor, &pass, &texture, why, sizeof(why))) {
 		hm_print("refused: a render pass: %s; the command buffer is failed and no encoder is returned\n", why);
