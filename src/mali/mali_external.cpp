@@ -5,6 +5,7 @@
 // (IOGPUDeviceUserClient: one GPU address space per connection, the tail stream CALLed from the queue's ring) and
 // hakios.akita_gpu.cpp (HakiosGPU: the vendor selectors 56/57, the description's properties).
 #include "mali_internal.h"
+#include <dlfcn.h>
 
 using namespace mali;
 
@@ -142,7 +143,14 @@ layoutOf(const hakios_metal_texture_layout &in, hakios_metal_texture &t, uint64_
     }
     const MaliFormat *f = findFormat(fmt);
     if (f == nullptr) {
-        fail("a texture of MTLPixelFormat %u (not served on the Mali yet)", fmt);
+        // (11-30) with Metal's own name for it where Metal is there (MTLPixelFormatGetName, private): the private
+        // formats are not in the SDK's header
+        const char *name = nullptr;
+#ifdef __APPLE__
+        static const char *(*getName)(unsigned) = (const char *(*)(unsigned))dlsym(RTLD_DEFAULT, "MTLPixelFormatGetName");
+        name = getName != nullptr ? getName(fmt) : nullptr;
+#endif
+        fail("a texture of MTLPixelFormat %u%s%s%s (not served on the Mali yet)", fmt, name ? " (" : "", name ? name : "", name ? ")" : "");
         return false;
     }
     unsigned samples = in.samples == 2 ? 4 : in.samples ? in.samples : 1;
