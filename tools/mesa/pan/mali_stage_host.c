@@ -173,11 +173,32 @@ main(int argc, char **argv)
 		return 1;
 	}
 	double t0 = now();
-	if (mali_stage_compile(vb, vs_size, vc, vn, 0, NULL, &vs, why, sizeof(why)) != 0) {
+	/* (11-30) MALI_FETCH="attr:format:offset:buffer,...;buffer:stride:step,...": a vertex descriptor (Metal's numbers),
+	 * the vertex function compiled with its stage_in fetched as on the phone (mali_vertex_compile) */
+	struct mali_vertex_fetch vf;
+	const char *fs_env = getenv("MALI_FETCH");
+	memset(&vf, 0, sizeof(vf));
+	if (fs_env != NULL) {
+		const char *semi = strchr(fs_env, ';');
+		unsigned a, f, o, bb, st, sp;
+		for (const char *p = fs_env; p != NULL && *p && (semi == NULL || p < semi); p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL) {
+			if (sscanf(p, "%u:%u:%u:%u", &a, &f, &o, &bb) == 4 && a < MALI_VERTEX_SLOTS) {
+				vf.attributes[a].format = f; vf.attributes[a].offset = o; vf.attributes[a].buffer = bb;
+			}
+		}
+		for (const char *p = semi ? semi + 1 : NULL; p != NULL && *p; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL) {
+			if (sscanf(p, "%u:%u:%u", &bb, &st, &sp) == 3 && bb < MALI_VERTEX_SLOTS) {
+				vf.layouts[bb].stride = st; vf.layouts[bb].step_function = sp; vf.layouts[bb].step_rate = 1;
+			}
+		}
+	}
+	if ((fs_env != NULL ? mali_vertex_compile(vb, vs_size, vc, vn, &vf, &vs, why, sizeof(why)) :
+	    mali_stage_compile(vb, vs_size, vc, vn, 0, NULL, &vs, why, sizeof(why))) != 0) {
 		printf("vertex %s (%zu bytes of AIR, %u constants): REFUSED in %.2f s: %s\n", argv[2], vs_size, vn, now() - t0, why);
 		return 2;
 	}
-	printf("vertex %s (%zu bytes of AIR, %u constants): %zu bytes of code in %.2f s\n", argv[2], vs_size, vn, vs.size, now() - t0);
+	printf("vertex %s (%zu bytes of AIR, %u constants): %zu bytes of code in %.2f s%s\n", argv[2], vs_size, vn, vs.size, now() - t0,
+	    vs.patch_points ? (vs.patch_quad ? " -- a quad patch function" : " -- a triangle patch function") : "");
 	static uint8_t known_bytes[4096];
 	struct mali_known_buffer known = { 0, known_bytes, 0 };
 	if (argc > 6 && strchr(argv[6], ':') != NULL) {

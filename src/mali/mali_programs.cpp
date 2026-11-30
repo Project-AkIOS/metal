@@ -526,6 +526,19 @@ hakios_metal_program_set_vertex_attribute(hakios_metal_program *p, unsigned inde
     return 0;
 }
 
+/* (11-30) a post-tessellation vertex function's control points (0: the program draws no patches); *QUAD its domain */
+unsigned
+hakios_metal_program_patch(hakios_metal_program *p, int *quad)
+{
+    if (p == nullptr) {
+        return 0;
+    }
+    if (quad != nullptr) {
+        *quad = p->vs.patch_quad;
+    }
+    return p->vs.patch_points;
+}
+
 int
 hakios_metal_program_set_vertex_layout(hakios_metal_program *p, unsigned buffer_index, unsigned stride,
     unsigned step_function, unsigned step_rate)

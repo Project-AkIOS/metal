@@ -421,6 +421,170 @@ types_init(void)
 }
 
 /*
+ * (11-30) TESSELLATION, EMULATED. The Mali has no tessellator; a post-tessellation vertex function ([[patch(quad|
+ * triangle, N)]], the front end's info.tess) runs as an ordinary vertex function over a fixed grid per patch: the draw
+ * is patchCount x K vertices (K: three per triangle of the densest grid the pipeline's maxTessellationFactor allows),
+ * and each vertex finds its patch, its triangle and its corner from its vertex id. The patch's factors (from the
+ * tessellation factor buffer, as Metal lays them out: MTLQuadTessellationFactorsHalf / MTLTriangleTessellationFactorsHalf)
+ * give the grid: the inside factors and the edges' rounded as the partition mode says (pow2, integer, fractional odd /
+ * even -- the fractional ones rounded up to their parity, without the fractional blend), the grid as fine as the finest
+ * of them along each direction; a point on an edge is snapped to that edge's own level, so two patches sharing an edge
+ * with one factor meet without cracks. Triangles past the grid, and every triangle of a patch with an edge factor of 0
+ * (Metal: culled), collapse to one point. The draw's numbers come in [[buffer(30)]], the stage's hidden parameters:
+ */
+#define TESS_PARAM_BUFFER 30
+struct tess_params {            /* (AkiosMetal's encoder fills it: AkiosMetalRender.m, drawPatches) */
+	uint64_t factors;       /* the factor buffer's GPU address + offset */
+	uint64_t patch_index;   /* the patch index buffer's (+ offset), 0: none */
+	uint64_t cp_index;      /* the control point index buffer's (+ offset), 0: none */
+	uint32_t instance_stride;       /* bytes between instances' factors (0: the factors do not step per instance) */
+	uint32_t patch_start, per_patch, max_level, partition, ccw;
+	float scale;
+	uint32_t patch_stride;          /* bytes between patches' factors (0: the factors do not step per patch) */
+	uint32_t cp_index_16;           /* the control point index buffer holds 16-bit indices (else 32) */
+	uint32_t pad;
+};
+_Static_assert(sizeof(struct tess_params) == 64, "AkiosMetal's encoder writes 64 bytes");
+
+static nir_def *
+tess_param(nir_builder *b, unsigned offset, unsigned bits)
+{
+	return nir_load_global(b, 1, bits, buffer_address(b, nir_imm_int(b, TESS_PARAM_BUFFER), nir_imm_int(b, offset)),
+	    .align_mul = bits / 8, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+}
+
+/* the patch this vertex belongs to: its index in the draw (patchStart + n), through the patch index buffer if there is one */
+static nir_def *
+tess_patch_index(nir_builder *b)
+{
+	nir_def *k = tess_param(b, offsetof(struct tess_params, per_patch), 32);
+	return nir_iadd(b, tess_param(b, offsetof(struct tess_params, patch_start), 32), nir_udiv(b, nir_load_vertex_id(b), k));
+}
+
+static nir_def *
+tess_patch_id(nir_builder *b)
+{
+	nir_def *index = tess_patch_index(b), *table = tess_param(b, offsetof(struct tess_params, patch_index), 64);
+	/* (the table read only where it is given: a select would still load from 0 + index * 4 -- a GPU page fault) */
+	nir_push_if(b, nir_ine_imm(b, table, 0));
+	nir_def *from = nir_load_global(b, 1, 32, nir_iadd(b, table, nir_u2u64(b, nir_imul_imm(b, index, 4))), .align_mul = 4);
+	nir_pop_if(b, NULL);
+	return nir_if_phi(b, from, index);
+}
+
+/* a factor rounded as the partition mode says (MTLTessellationPartitionMode: 0 pow2, 1 integer, 2 fractional odd,
+ * 3 fractional even), within 1 .. the most */
+static nir_def *
+tess_level(nir_builder *b, nir_def *f, nir_def *partition, nir_def *most)
+{
+	nir_def *one = nir_imm_float(b, 1.0f);
+	nir_def *c = nir_fceil(b, nir_fmin(b, nir_fmax(b, f, one), most));
+	nir_def *pow2 = nir_fexp2(b, nir_fceil(b, nir_flog2(b, c)));
+	nir_def *odd_up = nir_fadd(b, c, nir_fsub(b, one, nir_fmod(b, c, nir_imm_float(b, 2.0f))));
+	nir_def *even_up = nir_fmax(b, nir_fadd(b, c, nir_fmod(b, c, nir_imm_float(b, 2.0f))), nir_imm_float(b, 2.0f));
+	nir_def *r = nir_bcsel(b, nir_ieq_imm(b, partition, 0), pow2,
+	    nir_bcsel(b, nir_ieq_imm(b, partition, 2), odd_up, nir_bcsel(b, nir_ieq_imm(b, partition, 3), even_up, c)));
+	/* (rounding up past the most: back by the parity's step) */
+	return nir_bcsel(b, nir_flt(b, most, r), nir_fsub(b, r, nir_bcsel(b, nir_ieq_imm(b, partition, 0), nir_fmul_imm(b, r, 0.5), one)), r);
+}
+
+static nir_def *
+tess_snap(nir_builder *b, nir_def *p, nir_def *level)
+{
+	return nir_fdiv(b, nir_fround_even(b, nir_fmul(b, p, level)), level);
+}
+
+/* the vertex's place in its patch (u, v, w), from its vertex id and the patch's factors */
+static nir_def *
+tess_coord(nir_builder *b, bool quad)
+{
+	nir_def *k = tess_param(b, offsetof(struct tess_params, per_patch), 32);
+	nir_def *corner_all = nir_umod(b, nir_load_vertex_id(b), k);
+	nir_def *tri = nir_udiv_imm(b, corner_all, 3), *corner = nir_umod_imm(b, corner_all, 3);
+	nir_def *partition = tess_param(b, offsetof(struct tess_params, partition), 32);
+	nir_def *most = nir_u2f32(b, tess_param(b, offsetof(struct tess_params, max_level), 32));
+	nir_def *scale = tess_param(b, offsetof(struct tess_params, scale), 32);
+	nir_def *ccw = nir_ine_imm(b, tess_param(b, offsetof(struct tess_params, ccw), 32), 0);
+	const unsigned nf = quad ? 6 : 4;
+	nir_def *addr = nir_iadd(b, tess_param(b, offsetof(struct tess_params, factors), 64),
+	    nir_u2u64(b, nir_iadd(b, nir_imul(b, tess_patch_id(b), tess_param(b, offsetof(struct tess_params, patch_stride), 32)),
+	    nir_imul(b, nir_load_instance_id(b), tess_param(b, offsetof(struct tess_params, instance_stride), 32)))));
+	nir_def *f[6], *culled = nir_imm_false(b);
+	for (unsigned i = 0; i < nf; i++) {
+		f[i] = nir_fmul(b, nir_f2f32(b, nir_load_global(b, 1, 16, nir_iadd_imm(b, addr, 2 * i), .align_mul = 2)), scale);
+		if (i < nf - (quad ? 2 : 1)) {
+			culled = nir_ior(b, culled, nir_inot(b, nir_fgt_imm(b, f[i], 0.0)));   /* (0, negative or NaN: culled) */
+		}
+	}
+	nir_def *zero = nir_imm_float(b, 0.0f), *one = nir_imm_float(b, 1.0f);
+	/* (the corner in the order wound: corners 1 and 2 swapped for counter-clockwise) */
+	nir_def *cr = nir_bcsel(b, nir_iand(b, ccw, nir_ine_imm(b, corner, 0)), nir_isub(b, nir_imm_int(b, 3), corner), corner);
+	if (quad) {
+		/* edges: 0 u = 0, 1 v = 0, 2 u = 1, 3 v = 1; inside: 4 along u, 5 along v */
+		nir_def *e[4];
+		for (unsigned i = 0; i < 4; i++) e[i] = tess_level(b, f[i], partition, most);
+		nir_def *nu = nir_fmax(b, tess_level(b, f[4], partition, most), nir_fmax(b, e[1], e[3]));
+		nir_def *nv = nir_fmax(b, tess_level(b, f[5], partition, most), nir_fmax(b, e[0], e[2]));
+		nir_def *nui = nir_f2u32(b, nu), *nvi = nir_f2u32(b, nv);
+		nir_def *used = nir_ult(b, tri, nir_imul(b, nir_imul_imm(b, nui, 2), nvi));
+		nir_def *cell = nir_udiv_imm(b, tri, 2), *half = nir_umod_imm(b, tri, 2);
+		nir_def *i = nir_umod(b, cell, nui), *j = nir_udiv(b, cell, nui);
+		/* half 0: (0,0) (1,0) (1,1); half 1: (0,0) (1,1) (0,1) */
+		nir_def *dx = nir_bcsel(b, nir_ieq_imm(b, half, 0), nir_uge_imm(b, cr, 1), nir_ieq_imm(b, cr, 1));
+		nir_def *dy = nir_bcsel(b, nir_ieq_imm(b, half, 0), nir_ieq_imm(b, cr, 2), nir_uge_imm(b, cr, 1));
+		nir_def *x = nir_iadd(b, i, nir_b2i32(b, dx)), *y = nir_iadd(b, j, nir_b2i32(b, dy));
+		nir_def *u = nir_fdiv(b, nir_u2f32(b, x), nu), *v = nir_fdiv(b, nir_u2f32(b, y), nv);
+		v = nir_bcsel(b, nir_ieq_imm(b, x, 0), tess_snap(b, v, e[0]), nir_bcsel(b, nir_ieq(b, x, nui), tess_snap(b, v, e[2]), v));
+		u = nir_bcsel(b, nir_ieq_imm(b, y, 0), tess_snap(b, u, e[1]), nir_bcsel(b, nir_ieq(b, y, nvi), tess_snap(b, u, e[3]), u));
+		nir_def *keep = nir_iand(b, used, nir_inot(b, culled));
+		return nir_vec3(b, nir_bcsel(b, keep, u, zero), nir_bcsel(b, keep, v, zero), zero);
+	}
+	/* triangle: edges 0 u = 0, 1 v = 0, 2 w = 0; inside 3. Row r of the grid (0 .. n-1) has 2r + 1 triangles;
+	 * point (R, S), S <= R <= n, is (u, v, w) = ((R - S) / n, S / n, (n - R) / n) */
+	nir_def *e[3];
+	for (unsigned i = 0; i < 3; i++) e[i] = tess_level(b, f[i], partition, most);
+	nir_def *n = nir_fmax(b, tess_level(b, f[3], partition, most), nir_fmax(b, e[0], nir_fmax(b, e[1], e[2])));
+	nir_def *ni = nir_f2u32(b, n);
+	nir_def *used = nir_ult(b, tri, nir_imul(b, ni, ni));
+	nir_def *r = nir_f2u32(b, nir_ffloor(b, nir_fsqrt(b, nir_u2f32(b, tri))));
+	r = nir_bcsel(b, nir_ult(b, tri, nir_imul(b, r, r)), nir_iadd_imm(b, r, -1), r);
+	r = nir_bcsel(b, nir_uge(b, tri, nir_imul(b, nir_iadd_imm(b, r, 1), nir_iadd_imm(b, r, 1))), nir_iadd_imm(b, r, 1), r);
+	nir_def *kk = nir_isub(b, tri, nir_imul(b, r, r)), *m = nir_udiv_imm(b, kk, 2), *up = nir_ieq_imm(b, nir_umod_imm(b, kk, 2), 0);
+	/* up: (r,m) (r+1,m) (r+1,m+1); down: (r,m) (r+1,m+1) (r,m+1) */
+	nir_def *R = nir_iadd(b, r, nir_b2i32(b, nir_bcsel(b, up, nir_uge_imm(b, cr, 1), nir_ieq_imm(b, cr, 1))));
+	nir_def *S = nir_iadd(b, m, nir_b2i32(b, nir_bcsel(b, up, nir_ieq_imm(b, cr, 2), nir_uge_imm(b, cr, 1))));
+	nir_def *u = nir_fdiv(b, nir_u2f32(b, nir_isub(b, R, S)), n), *v = nir_fdiv(b, nir_u2f32(b, S), n);
+	nir_def *on_u0 = nir_ieq(b, R, S), *on_v0 = nir_ieq_imm(b, S, 0), *on_w0 = nir_ieq(b, R, ni);
+	nir_def *v0 = tess_snap(b, v, e[0]);
+	nir_def *u1 = tess_snap(b, u, e[1]);
+	nir_def *u2 = tess_snap(b, u, e[2]);
+	u = nir_bcsel(b, on_u0, zero, nir_bcsel(b, on_v0, u1, nir_bcsel(b, on_w0, u2, u)));
+	v = nir_bcsel(b, on_u0, v0, nir_bcsel(b, on_v0, zero, nir_bcsel(b, on_w0, nir_fsub(b, one, u2), v)));
+	nir_def *w = nir_fsub(b, one, nir_fadd(b, u, v));
+	nir_def *keep = nir_iand(b, used, nir_inot(b, culled));
+	return nir_vec3(b, nir_bcsel(b, keep, u, zero), nir_bcsel(b, keep, v, zero), nir_bcsel(b, keep, w, one));
+}
+
+static bool
+lower_tessellation(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+	bool *quad = data;
+
+	if (in->intrinsic != nir_intrinsic_load_tess_coord && in->intrinsic != nir_intrinsic_load_tess_coord_xy &&
+	    in->intrinsic != nir_intrinsic_load_primitive_id) {
+		return false;
+	}
+	b->cursor = nir_before_instr(&in->instr);
+	nir_def *v = in->intrinsic == nir_intrinsic_load_primitive_id ? tess_patch_id(b) : tess_coord(b, *quad);
+	if (in->intrinsic == nir_intrinsic_load_tess_coord_xy) {
+		v = nir_trim_vector(b, v, 2);
+	}
+	nir_def_rewrite_uses(&in->def, v);
+	nir_instr_remove(&in->instr);
+	return true;
+}
+
+/*
  * A vertex function's [[stage_in]] attributes fetched in the shader, as Metal's vertex descriptor says: each read of an
  * input variable at VERT_ATTRIB_GENERIC0 + n becomes a global load at buffer(b)'s address + offset + stride * index --
  * the index the vertex's id, or the instance's (divided by the step rate, plus the base instance), or 0 -- converted
@@ -441,10 +605,13 @@ lower_vertex_fetch(nir_builder *b, nir_intrinsic_instr *in, void *data)
 	if (in->intrinsic != nir_intrinsic_load_deref) {
 		return false;
 	}
-	nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+	nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+	nir_variable *var = nir_deref_instr_get_variable(deref);
 	if (var == NULL || var->data.mode != nir_var_shader_in || var->data.location < VERT_ATTRIB_GENERIC0) {
 		return false;
 	}
+	/* (11-30) a patch function's control point: an input array indexed by the point */
+	nir_def *point = deref->deref_type == nir_deref_type_array ? deref->arr.index.ssa : NULL;
 	unsigned slot = var->data.location - VERT_ATTRIB_GENERIC0;
 	if (slot >= MALI_VERTEX_SLOTS || st->fetch->attributes[slot].format == 0) {
 		st->why = "a [[stage_in]] attribute the vertex descriptor does not describe";
@@ -480,6 +647,35 @@ lower_vertex_fetch(nir_builder *b, nir_intrinsic_instr *in, void *data)
 	b->cursor = nir_before_instr(&in->instr);
 	nir_def *index = step == 1 ? nir_load_vertex_id(b) :
 	    step == 2 ? nir_iadd(b, nir_udiv_imm(b, nir_load_instance_id(b), rate), nir_load_base_instance(b)) : nir_imm_int(b, 0);
+	if (step == 3 || step == 4) {
+		/* (11-30) MTLVertexStepFunctionPerPatch: the patch's id; PerPatchControlPoint: its point -- patch x N + point,
+		 * or that entry of the control point index buffer (16- or 32-bit, as the pipeline says) */
+		if (b->shader->info.tess.tcs_vertices_out == 0) {
+			st->why = "a per-patch vertex attribute in a function that is not a patch function";
+			return false;
+		}
+		nir_def *patch = tess_patch_id(b);
+		index = patch;
+		if (step == 4) {
+			nir_def *flat = nir_iadd(b, nir_imul_imm(b, patch, b->shader->info.tess.tcs_vertices_out),
+			    point != NULL ? nir_u2u32(b, point) : nir_imm_int(b, 0));
+			nir_def *table = tess_param(b, offsetof(struct tess_params, cp_index), 64);
+			/* (read only where there is a table, at its own index size: branches, not selects -- see tess_patch_id) */
+			nir_push_if(b, nir_ine_imm(b, table, 0));
+			nir_push_if(b, nir_ine_imm(b, tess_param(b, offsetof(struct tess_params, cp_index_16), 32), 0));
+			nir_def *narrow = nir_u2u32(b, nir_load_global(b, 1, 16, nir_iadd(b, table, nir_u2u64(b, nir_imul_imm(b, flat, 2))), .align_mul = 2));
+			nir_push_else(b, NULL);
+			nir_def *wide = nir_load_global(b, 1, 32, nir_iadd(b, table, nir_u2u64(b, nir_imul_imm(b, flat, 4))), .align_mul = 4);
+			nir_pop_if(b, NULL);
+			nir_def *mapped = nir_if_phi(b, narrow, wide);
+			nir_pop_if(b, NULL);
+			index = nir_if_phi(b, mapped, flat);
+		}
+		st->buffers |= 1u << TESS_PARAM_BUFFER;
+	} else if (point != NULL) {
+		st->why = "a control point read from an attribute that is not per patch control point";
+		return false;
+	}
 	nir_def *addr = buffer_address(b, nir_imm_int(b, buffer),
 	    nir_iadd_imm(b, nir_imul_imm(b, index, stride), st->fetch->attributes[slot].offset));
 	nir_def *v;
@@ -1578,6 +1774,9 @@ compile_stage(const void *bitcode, size_t size, const struct mali_constant *cons
 				used |= 1u << r->index;
 			}
 		}
+		if (want == MESA_SHADER_VERTEX && s->info.tess.tcs_vertices_out != 0) {
+			used |= 1u << TESS_PARAM_BUFFER;        /* (11-30) a patch function's hidden parameters */
+		}
 		if (want == MESA_SHADER_VERTEX && fetch != NULL) {
 			for (unsigned a = 0; a < MALI_VERTEX_SLOTS; a++) {
 				if (fetch->attributes[a].format != 0 && fetch->attributes[a].buffer < 31) {
@@ -1641,10 +1840,25 @@ compile_stage(const void *bitcode, size_t size, const struct mali_constant *cons
 		out->workgroup[i] = s->info.workgroup_size_variable ? 0 : s->info.workgroup_size[i];
 	}
 
+	if (want == MESA_SHADER_VERTEX && s->info.tess.tcs_vertices_out != 0) {
+		/* (11-30) the tessellator, emulated (above) */
+		bool quad = s->info.tess._primitive_mode == TESS_PRIMITIVE_QUADS;
+		NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_tessellation, nir_metadata_none, &quad);
+		if (fetch == NULL) {
+			if (out->num_resources == MALI_KERNEL_MAX_RESOURCES) {
+				say(error, error_size, "%s: more than %u resources", out->name, MALI_KERNEL_MAX_RESOURCES);
+				goto done;
+			}
+			out->resources[out->num_resources++] = (struct mali_kernel_resource){ AIR_RESOURCE_DEVICE_BUFFER, TESS_PARAM_BUFFER,
+			    0, 1, 0, 0, 0, slot_of[TESS_PARAM_BUFFER] };
+		}
+		out->patch_points = s->info.tess.tcs_vertices_out;
+		out->patch_quad = quad;
+	}
 	if (want == MESA_SHADER_VERTEX && fetch != NULL) {
-		struct fetch_state st = { fetch, NULL, 0 };
+		struct fetch_state st = { fetch, NULL, s->info.tess.tcs_vertices_out != 0 ? 1u << TESS_PARAM_BUFFER : 0 };
 
-		NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_vertex_fetch, nir_metadata_control_flow, &st);
+		NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_vertex_fetch, nir_metadata_none, &st);
 		if (st.why != NULL) {
 			say(error, error_size, "%s: %s", out->name, st.why);
 			goto done;

@@ -329,6 +329,9 @@ void hakios_metal_program_free(hakios_metal_program *program);
 /* the buffers made from the kernel and those taken again from a queue's pool since the last call, and the bytes made */
 void hakios_metal_buffer_counts(unsigned *made, unsigned *reused, unsigned long long *bytes);
 const char *hakios_metal_program_name(hakios_metal_program *program);   /* "vs+fs" */
+/* (11-30) a post-tessellation vertex function's control points (0: not one), *QUAD 1 for a quad domain: its draws are
+ * patchCount x (3 x triangles of the densest grid) vertices with the hidden parameters in [[buffer(30)]] (compile_mali.c) */
+unsigned hakios_metal_program_patch(hakios_metal_program *program, int *quad);
 /* the pipeline descriptor's label, for diagnostics (the Mali: metal_skipprog= matches it as well as the name, and
  * metal_progsay says it) -- one program name stands for many of CoreAnimation's pipelines */
 void hakios_metal_program_set_label(hakios_metal_program *program, const char *label);
