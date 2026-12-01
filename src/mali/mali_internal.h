@@ -1259,7 +1259,53 @@ bool bootArg(const char *word);
 }  // namespace mali
 using namespace mali;   // (it was an anonymous namespace: its names are seen outside it)
 
+// (12-01) A COMMAND BUFFER'S LISTS, KEPT FOR THE NEXT ONE. A window-server frame records ~50-140 draws of ~4.5 KB each
+// (DrawJob + Job): lists that grew from nothing every frame, in memory fresh from the system (first-touch faults, the
+// growth's moves) -- 14 us of each draw, ~1 ms of a frame. A finished command buffer's emptied lists, their memory
+// warm, go to the next.
+struct CbSpare {
+    std::vector<DrawJob> draws;
+    std::vector<Job> blits;
+    std::vector<hakios_metal_texture *> held_textures;
+    std::vector<hakios_metal_buffer *> held;
+    std::vector<hakios_metal_program *> programs;
+};
+inline std::mutex g_cb_spare_lock;
+inline std::vector<CbSpare> g_cb_spares;
+
 struct hakios_metal_cb {
+    hakios_metal_cb()
+    {
+        std::lock_guard<std::mutex> g(g_cb_spare_lock);
+        if (!g_cb_spares.empty()) {
+            CbSpare &sp = g_cb_spares.back();
+            draws.swap(sp.draws);
+            blits.swap(sp.blits);
+            held_textures.swap(sp.held_textures);
+            held.swap(sp.held);
+            programs.swap(sp.programs);
+            g_cb_spares.pop_back();
+        }
+    }
+    ~hakios_metal_cb()
+    {
+        draws.clear();
+        blits.clear();
+        held_textures.clear();
+        held.clear();
+        programs.clear();
+        if (draws.capacity() > 2048 || blits.capacity() > 2048) return;     // (an unusually big one: its memory back)
+        std::lock_guard<std::mutex> g(g_cb_spare_lock);
+        if (g_cb_spares.size() < 8) {
+            g_cb_spares.emplace_back();
+            CbSpare &sp = g_cb_spares.back();
+            draws.swap(sp.draws);
+            blits.swap(sp.blits);
+            held_textures.swap(sp.held_textures);
+            held.swap(sp.held);
+            programs.swap(sp.programs);
+        }
+    }
     hakios_metal_queue *queue;
     void (*scheduled)(hakios_metal_cb *, void *) = nullptr;  // (hakios_metal_cb_on_scheduled: after the submission)
     void *scheduled_context = nullptr;

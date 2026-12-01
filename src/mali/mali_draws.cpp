@@ -30,6 +30,12 @@ markBusy(hakios_metal_cb *cb, hakios_metal_device *d, hakios_metal_texture *t)
             return;
         }
     }
+    if (d->external) {
+        // (12-01) over IOGPU there is no such call (the kernel's own gate holds a buffer that writes a surface on the
+        // panel: akios_iogpu's waitsMet): it failed, nothing was remembered, and every draw into a surface asked again
+        // -- a call into the kernel per draw, ~5 us of each
+        return;
+    }
     struct { uint32_t surface; int32_t delta; } r = { t->surface, 1 };
     {
         std::lock_guard<std::mutex> g(d->lock);
@@ -275,6 +281,13 @@ preloadProgram(hakios_metal_device *d, unsigned targets, unsigned zs)
     return p;
 }
 
+// (12-01) where a draw's processor time goes (AkiosMetal's metal_cpustats reads and clears these)
+extern "C" { uint64_t hakios_metal_laps[16], hakios_metal_lap_n[16]; int hakios_metal_laps_on; }
+#include <time.h>
+static inline uint64_t hm_now() { return hakios_metal_laps_on ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0; }
+#define HM_LAP(k) if (hakios_metal_laps_on) (hm_e = hm_now(), __atomic_add_fetch(&hakios_metal_laps[k], hm_e - hm_s, __ATOMIC_RELAXED), \
+    __atomic_add_fetch(&hakios_metal_lap_n[k], 1, __ATOMIC_RELAXED), hm_s = hm_e)
+
 int
 drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal_render_pass *pass,
     const struct hakios_metal_viewport *viewport, const struct hakios_metal_scissor *scissor, unsigned primitive,
@@ -284,6 +297,7 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
     hakios_metal_texture *const *fs_textures, unsigned fs_texture_count, hakios_metal_sampler *const *fs_samplers,
     unsigned fs_sampler_count, const IndexInfo *ix, const uint32_t *fs_words, unsigned fs_word_count)
 {
+    uint64_t hm_s = hm_now(), hm_e;
     if (atLevels(pass)) {
         struct hakios_metal_render_pass q;
         hakios_metal_texture *views[10];
@@ -399,6 +413,7 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
     // So each target set (keyed on colour attachment 1, CoreAnimation's memoryless one, or else attachment 0) remembers
     // the most targets a draw of it had, and a draw with fewer takes the missing ones too -- outputs it never writes, a
     // scratch target never loaded nor written back -- and samePass keeps it in the Mali pass. Boot-arg mwide=0: not done.
+    HM_LAP(1);
     static const bool no_wide = bootArg("mwide=0");
     if (refused == nullptr && !no_wide && t != nullptr) {
         hakios_metal_texture *key = rts > 1 && pass->more[0].texture != nullptr ? pass->more[0].texture : t;
@@ -512,6 +527,7 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
             }
         }
     }
+    HM_LAP(2);
     DrawJob dj = {};
     dj.samples = t->samples;
     dj.target_tex = t;
@@ -598,6 +614,7 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
         dj.sampler_count = 1;
         dj.samplers[0][0] = 1 | 9u << 8 | 9u << 12 | 9u << 16 | 1u << 21 | 1u << 25 | 1u << 26 | 1u << 27 | 1u << 28;
     }
+    HM_LAP(3);
     for (unsigned i = 0; i < dj.texture_count; i++) {
         dj.textures[i] = (fs_null_at & 1u << i) ? nothingTexture(d) : i < fs_texture_count && fs_textures[i] != nullptr ? fs_textures[i] :
             (fs_nothing_at & 1u << i) ? nothingTexture(d) : nullptr;
@@ -717,6 +734,7 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
         dj.pre_target = t;                              // (held with the draw's target below)
     }
     {
+    HM_LAP(4);
         static const bool no_ir = bootArg("metal_noir");
         const unsigned irzs = (dj.has_z ? 1u : 0u) | (dj.has_s ? 2u : 0u);
         hakios_metal_program *irp = no_ir ? nullptr : loads && irzs == 0 ? pre : preloadProgram(d, rts, irzs | ms4);
@@ -916,6 +934,7 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
     dj.instances = instance_count;
     dj.vertex_start = ix ? (unsigned)ix->base_vertex : vertex_start;
     // DCD0: scissor to the bounding box, cull zero area (v11); the face culled and the front's winding.
+    HM_LAP(5);
     // THE WINDING AS METAL NAMES IT (11-13): Metal's clockwise is clockwise as the target shows the triangle (y down),
     // and so is the Mali's "front face CCW" (panvk sets it from Vulkan's framebuffer-space winding, which is that
     // too). From 11-10 until now it was FLIPPED here, on the strength of sb_cube=1's cube -- CoreAnimation layers,
@@ -993,6 +1012,7 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
     dj.scissor_min = x0 | y0 << 16;
     dj.scissor_max = (x1 - 1) | (y1 - 1) << 16;
     // recorded: the GPU's state kept alive until it is done
+    HM_LAP(6);
     Job j = {};
     j.shader = DRAW;
     j.dst = cb->draws.size();
@@ -1024,6 +1044,7 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
     for (auto *b : used) {
         cb->hold(b);
     }
+    HM_LAP(7);
     return 0;
 }
 } }  // namespace mali, extern "C++"
