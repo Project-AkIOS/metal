@@ -933,6 +933,16 @@ inline const MaliFormat kFormats[] = {
     { 53, 133u << 12 | 16, 4 },                 // R32Uint
     { 55, 167u << 12 | 16, 4 },                 // R32Float
     { 70, 187u << 12 | 0, 4 },                  // RGBA8Unorm
+    // (12-01) Apple's RGB views of two-plane surfaces (RGB8_420/422/444_2P 540..542, RGB10_* 543..548): no such
+    // layout on the Mali. The GPU's picture of such a surface is an RGBA8 image of its own beside the planes
+    // (the kernel's MiniIOSurface gives it; AkiosMetalTexture.m), read without its alpha (RGB1) as the format has none.
+    { 540, 187u << 12 | 16, 4 }, { 541, 187u << 12 | 16, 4 }, { 542, 187u << 12 | 16, 4 }, { 543, 187u << 12 | 16, 4 },
+    { 544, 187u << 12 | 16, 4 }, { 545, 187u << 12 | 16, 4 }, { 546, 187u << 12 | 16, 4 }, { 547, 187u << 12 | 16, 4 },
+    { 548, 187u << 12 | 16, 4 },
+    // (12-01) RGB10A8_2P_XR10 and its sRGB twin (550, 551: RenderBox's icon textures on Apple3 and up), not over a
+    // surface: extended-range colour plus 8-bit alpha, kept here as RGBA16Float -- every value of the format is exact
+    // in it, blending is the float's (linear, as the format's). Not for getBytes in the two-plane layout.
+    { 550, 223u << 12 | 0, 8 }, { 551, 223u << 12 | 0, 8 },
     { 71, 187u << 12 | 0 | 1u << 20, 4 },       // RGBA8Unorm_sRGB
     { 80, 187u << 12 | 4, 4 },                  // BGRA8Unorm
     { 81, 187u << 12 | 4 | 1u << 20, 4 },       // BGRA8Unorm_sRGB

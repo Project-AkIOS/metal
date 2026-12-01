@@ -84,6 +84,8 @@ rtFormat(unsigned f, uint32_t &rt1)
     bool bgra, srgb = f == 71 || f == 81, flt = false, raw = false, wide = false, integer = false;
     switch (f) {
     case 70: case 71: wb = 19; bgra = false; break;     // R8G8B8A8
+    case 540: case 541: case 542: case 543: case 544: case 545: case 546: case 547: case 548:   // (12-01: their RGBA8 image)
+        wb = 19; bgra = false; break;
     case 80: case 81: wb = 19; bgra = true; break;
     case 43: wb = 28; bgra = true; break;               // BGR5A1Unorm: R5G5B5A1
     case 40: wb = 21; bgra = true; break;               // B5G6R5Unorm: R5G6B5
@@ -113,7 +115,7 @@ rtFormat(unsigned f, uint32_t &rt1)
     // RGBA16Float (11-13: HDR and wide-colour content): the tile buffer's RGBA16F (internal format 18, written back as
     // the float colour format 19), EIGHT bytes a pixel -- two of the tile's kilobytes (rtKilobytes: the targets after it
     // start further on, the framebuffer's allocation counts it), its clear two words (rtClearHigh)
-    case 115: wb = 19; bgra = false; flt = true; wide = true; break;
+    case 115: case 550: case 551: wb = 19; bgra = false; flt = true; wide = true; break;
     // RG11B10Float (11-13; not run on the phone yet): the tile buffer's RG11F_B10F (internal format 20, the float
     // colour format 20 -- Mesa's BFMT_FLOAT(R11G11B10_FLOAT, RG11F_B10F) for this architecture), four bytes a pixel
     // like the rest; the blend's memory format the texture's (89), its clear the packed word (rtClear)

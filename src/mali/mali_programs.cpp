@@ -821,7 +821,9 @@ rawBlend(hakios_metal_program *p, unsigned i)
     // one only when its blend is computed in the shader (nir_lower_blend then reads and writes it as the floats it holds
     // -- it took every target for RGBA8, clamped to 0..1) -- told otherwise, the program takes the shader-blend compile
     // for nothing
-    const unsigned f = p->rt_format[i];
+    // (12-01: the formats kept as another's -- mali_internal.h kFormats -- are told as what they are kept as)
+    const unsigned f0 = p->rt_format[i];
+    const unsigned f = f0 >= 540 && f0 <= 548 ? 70 : f0 == 550 || f0 == 551 ? 115 : f0;
     // (11-19) ALWAYS, now: a function that only READS a float attachment (framebuffer fetch) has no blend of its own there,
     // was not told, and read the half floats as RGBA8 -- RenderBox's accumulator_color reads the coverage its
     // mask_accumulate draws left in an RG16Float attachment: every shape filled that way was missing (the News widget's
