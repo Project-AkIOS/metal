@@ -1,5 +1,6 @@
 // mali_programs.cpp (split from c_api_mali.cpp, 11-24)
 #include "mali_internal.h"
+#include <cerrno>
 
 using namespace mali;
 
@@ -51,17 +52,43 @@ cacheTrim(const std::string &dir)
         (unsigned long long)(was >> 10), removed, (unsigned long long)(total >> 10));
 }
 
+static char gCacheTried[1400];          // (12-01) which directories were tried and why not, for the plug-in's trace
+extern "C" const char *hakios_metal_cache_tried(void) { return gCacheTried; }
+
 const std::string &
 cacheDir()
 {
     static std::string dir;
     static std::once_flag once;
     std::call_once(once, [] {
-        const char *tries[] = { "/private/var/mobile/Library/Caches/com.hakios.metal-mali", "/private/var/tmp/com.hakios.metal-mali" };
+        // (12-01) the user's own cache directory second (confstr _CS_DARWIN_USER_CACHE_DIR: where Metal keeps its own
+        // caches): /private/var/tmp is emptied at every boot, so a process that cannot write mobile's Library --
+        // iconservicesagent -- compiled its six uber pipelines again each boot, ~15 s each, SpringBoard's main thread
+        // waiting on it for icons (the tester's home screen not following his finger).
+        static char user_dir[1100];
+        {
+            char base[1024] = {};
+            if (confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base)) > 0 && base[0] == '/') {
+                snprintf(user_dir, sizeof(user_dir), "%s%scom.hakios.metal-mali", base, base[strlen(base) - 1] == '/' ? "" : "/");
+            }
+        }
+        // (12-01, second form) ... and it has no such directory either (uid 276, HOME /var/empty): third, a directory
+        // of ours every user may write, made at boot by klogsave (root) on the data volume
+        // (a folder per user there: each makes its own, 0755, so one user's cache is not another's to write)
+        static char shared_dir[96];
+        snprintf(shared_dir, sizeof(shared_dir), "/private/var/db/akios-metal-cache/%d", (int)getuid());
+        const char *tries[] = { "/private/var/mobile/Library/Caches/com.hakios.metal-mali", user_dir, shared_dir,
+            "/private/var/tmp/com.hakios.metal-mali" };
+        int at = snprintf(gCacheTried, sizeof(gCacheTried), "uid %d HOME %s TMPDIR %s;", (int)getuid(), getenv("HOME") ?: "-", getenv("TMPDIR") ?: "-");
         for (const char *t : tries) {
-            mkdir(t, 0755);
+            if (t[0] == 0) continue;
+            const int made = mkdir(t, 0755), made_errno = errno;
             struct stat st;
-            if (stat(t, &st) == 0 && S_ISDIR(st.st_mode) && access(t, W_OK) == 0) {
+            const bool ok = stat(t, &st) == 0 && S_ISDIR(st.st_mode) && access(t, W_OK) == 0;
+            if (at < (int)sizeof(gCacheTried) - 200) {
+                at += snprintf(gCacheTried + at, sizeof(gCacheTried) - at, " %s: %s (mkdir %d errno %d)", t, ok ? "taken" : "no", made, made ? made_errno : 0);
+            }
+            if (ok) {
                 dir = t;
                 break;
             }
@@ -319,6 +346,21 @@ cacheStore(uint64_t key, const mali_kernel_binary &vs, const mali_kernel_binary 
 }
 } }  // namespace mali, extern "C++"
 
+static std::mutex gLastMissLock;
+static char gLastMiss[900];
+extern "C" const char *hakios_metal_cache_last_miss(void) { return gLastMiss; }
+
+// (12-01) the shader cache's counters and directory, for the plug-in's trace of a slow pipeline
+extern "C" const char *
+hakios_metal_cache_stats(unsigned *found, unsigned *missing, unsigned *bad, unsigned *unwritten)
+{
+    *found = (unsigned)mali::cache_hits;
+    *missing = (unsigned)mali::cache_misses;
+    *bad = (unsigned)mali::cache_bad;
+    *unwritten = (unsigned)mali::cache_unwritten;
+    return mali::cacheDir().empty() ? "(none)" : mali::cacheDir().c_str();
+}
+
 // (11-29) MTLLinkedFunctions: the plug-in names a pipeline's linked functions just before it makes the program
 static thread_local std::vector<std::vector<uint8_t>> tPendingLinked;
 
@@ -376,6 +418,18 @@ hakios_metal_program_new_bitcode_constants(const void *vs_bitcode, size_t vs_siz
     auto t1 = std::chrono::steady_clock::now();
     bool found = cacheLoad(key, &p->vs, &p->fs);
     auto t2 = std::chrono::steady_clock::now();
+    if (!found) {
+        // (12-01) what the key was made of, for a miss that should have been a hit (hakios_metal_cache_last_miss)
+        auto h1 = [](const void *d, size_t n) { uint64_t h = 14695981039346656037ULL; fnv(h, d, n); return h; };
+        std::lock_guard<std::mutex> g(gLastMissLock);
+        int at = snprintf(gLastMiss, sizeof(gLastMiss), "key %016llx: vs %016llx/%zu fs %016llx/%zu, %u+%u constants %016llx %016llx, format %u, linked",
+            (unsigned long long)key, (unsigned long long)h1(vs_bitcode, vs_size), vs_size, (unsigned long long)h1(fs_bitcode, fs_size), fs_size,
+            vs_count, fs_count, (unsigned long long)h1(vc.data(), vc.size() * sizeof(vc[0])), (unsigned long long)h1(fc.data(), fc.size() * sizeof(fc[0])),
+            color_pixel_format);
+        for (const auto &m : p->linked) {
+            if (at < (int)sizeof(gLastMiss) - 40) at += snprintf(gLastMiss + at, sizeof(gLastMiss) - at, " %016llx/%zu", (unsigned long long)h1(m.data(), m.size()), m.size());
+        }
+    }
     {
         // (a slow program's time by step, 11-10: CoreAnimation's uber pipelines took 1-3 s with their cache file found)
         auto ms = [](std::chrono::steady_clock::duration d) {
